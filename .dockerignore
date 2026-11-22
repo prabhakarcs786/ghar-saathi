@@ -1,0 +1,17 @@
+node_modules
+dist
+test-results
+playwright-report
+tests
+.git
+.preview
+**/.DS_Store
+backend/.venv
+backend/.env
+backend/.env.*
+backend/tests
+backend/.pytest_cache
+**/__pycache__
+*.db
+.env
+.env.*

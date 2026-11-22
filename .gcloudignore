@@ -1,0 +1,10 @@
+# Source uploaded by `gcloud run deploy --source .`: secrets and local state stay on this machine.
+.gcloudignore
+.git
+#!include:.gitignore
+node_modules/
+dist/
+tests/
+backend/tests/
+backend/.env
+backend/.env.*

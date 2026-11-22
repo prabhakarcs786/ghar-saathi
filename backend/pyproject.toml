@@ -1,0 +1,20 @@
+[project]
+name = "gharsaathi-backend"
+version = "0.1.0"
+description = "GharSaathi booking backend: agent tools, confirmation tokens and bookings ledger"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "google-genai>=3.6.1",
+    "uvicorn[standard]>=0.30",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "httpx2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
