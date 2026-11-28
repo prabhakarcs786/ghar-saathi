@@ -289,6 +289,60 @@ class Desk:
             return {'escalated': True, 'next': 'Tell the customer a coordinator will call back.'}, reason[:300], 'hold'
         return self._run('escalate_to_human', session_id, action)
 
+    # Bookings made on a partner website by the browser agent
+
+    def web_started(self, session_id: str, site: str, task: str, category: str = 'Restaurant table') -> None:
+        def action(db: sqlite3.Connection, session: sqlite3.Row):
+            self._update(db, session_id, phase='matching', category=category, issue=task[:500], provider=None, slot=None, details='{}', reason=None)
+            return {}, f'{site} · {task[:160]}', 'done'
+        self._run('book_on_website', session_id, action)
+
+    def web_review(self, session_id: str, venue: str, when: str, guests: int | None, price: int | None = None, from_place: str = '', to_place: str = '') -> None:
+        def action(db: sqlite3.Connection, session: sqlite3.Row):
+            if price:
+                low = high = int(price)
+            elif guests and session['category'] == 'Restaurant table':
+                low, high = partners.Restaurants.per_person[0] * guests, partners.Restaurants.per_person[1] * guests
+            else:
+                low = high = 0
+            details = {key: value for key, value in (('party_size' if session['category'] == 'Restaurant table' else 'passengers', guests),
+                                                     ('from_place', from_place[:80]), ('to_place', to_place[:80])) if value}
+            self._update(db, session_id, phase='review', provider=venue[:120], slot=when[:80], details=json.dumps(details),
+                         price_low=low, price_high=high, proposed_at=self.clock())
+            return {}, f'Waiting for the customer\u2019s yes · {venue}, {when}', 'hold'
+        self._run('ready_to_confirm', session_id, action)
+
+    def customer_said_yes(self, session_id: str, since: int) -> bool:
+        with self._tx() as db:
+            answer = self._last_customer_turn(db, session_id, since)
+        return bool(answer) and rules.is_yes(answer['text']) and answer['clarity'] >= rules.MIN_CLARITY
+
+    def web_booked(self, session_id: str, site: str, reference: str) -> dict[str, Any]:
+        def action(db: sqlite3.Connection, session: sqlite3.Row):
+            self._expect(session, 'review')
+            if db.execute('select 1 from bookings where id = ?', (session_id,)).fetchone():
+                raise Refused('This session already has a booking.')
+            now = self.clock()
+            details = self._details(session)
+            if session['category'] == 'Restaurant table':
+                summary = f'Table for {details["party_size"]}' if details.get('party_size') else 'Table'
+            else:
+                route = ' to '.join(part for part in (details.get('from_place'), details.get('to_place')) if part)
+                summary = f'{session["category"]} {route}'.strip()
+            self._update(db, session_id, phase='confirmed')
+            db.execute("insert into bookings (id, service, provider, area, slot, price_low, price_high, language, status, version, created, updated, details) values (?, ?, ?, ?, ?, ?, ?, ?, 'Booked', 1, ?, ?, ?)",
+                       (session_id, session['category'], session['provider'], session['area'], session['slot'], session['price_low'], session['price_high'], session['language'], now, now, f'{summary} · {site} ref {reference}'))
+            self._notify(db, session_id, f'GharSaathi: Booking {session_id} confirmed on {site} (ref {reference}). {session["provider"]}, {summary[0].lower() + summary[1:]}, {session["slot"]}. Reply CANCEL to cancel.')
+            return {'booking_id': session_id, 'reference': reference}, f'Booked on {site} · ref {reference}', 'done'
+        return self._run('web_booking', session_id, action)
+
+    def web_stopped(self, session_id: str, reason: str) -> None:
+        def action(db: sqlite3.Connection, session: sqlite3.Row):
+            if session['phase'] != 'confirmed':
+                self._update(db, session_id, phase='cancelled', reason=reason[:300])
+            return {}, reason[:300], 'hold'
+        self._run('book_on_website', session_id, action)
+
     def _notify(self, db: sqlite3.Connection, booking_id: str, text: str) -> None:
         started = time.perf_counter()
         db.execute("insert into notices (booking_id, channel, to_phone, text, at) values (?, 'WhatsApp', ?, ?, ?)", (booking_id, rules.CUSTOMER_PHONE, text, self.clock()))

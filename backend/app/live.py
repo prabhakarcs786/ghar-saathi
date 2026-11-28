@@ -4,6 +4,8 @@ import contextlib
 import json
 import logging
 import os
+import re
+import secrets
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -26,6 +28,11 @@ MAX_TEXT = 500
 NOISY_FLOOR = 0.25
 TRANSCRIPT_GRACE_S = 2.0
 APPROVAL_POLL_S = 1.5
+# Gemini Live closes a quiet session; while the website agent works, a short silence keeps it open.
+KEEPALIVE_S = 15.0
+SILENCE = bytes(3200)
+# Saathi says what the website agent is doing at most this often.
+NARRATE_S = 20.0
 CLOSED = ('confirmed', *rules.TERMINAL)
 # Raised when sending to a browser that has already hung up.
 GONE = (RuntimeError, WebSocketDisconnect)
@@ -49,18 +56,50 @@ Work only through the tools, in this order: classify_issue, check_duplicate, fin
 - Emergencies (gas, sparks, fire, flooding): give the safety advice first and never book a visit.
 - If the customer asks for a person, or the request is unusual or unsafe, call escalate_to_human.
 - If the customer wants to cancel, call cancel_booking. To change the time of a draft or booking, call propose_booking with the new slot.
+
+Restaurant tables, cabs and buses can be booked on a partner's own website by your browser agent, which the customer watches live on screen.
+- When the customer names a supported partner (redBus, Uber, Ola, Swiggy, Zomato or Saathi Dineout), use it without asking which app again.
+    Otherwise call offer_partners with the kind, offer the available choices and wait for their answer. A tap counts as their answer.
+- If they choose "GharSaathi partners" for a cab or bus, use the usual tools from classify_issue onwards instead of the website.
+- Otherwise get the details (restaurant or area, or pickup and drop, or route; day; time; number of people),
+  then call book_on_website once with the partner key and one complete English task,
+    for example "Book a table at Malgudi Mess in Indiranagar for 4 people tomorrow at 8:00 PM". Ask only for missing details. Do not use classify_issue for restaurant tables.
+- If book_on_website returns an error, explain it briefly and offer another partner from the list.
+- Then say in one short sentence that you are opening the partner's website on their screen. You will receive messages starting with "Website update".
+- If the website needs the mobile number or OTP, ask the customer to type it in the box on screen. Never ask them to say it aloud.
+- When an update says the booking is waiting for approval, read the summary in the customer's language and ask for a clear yes.
+  For a real partner (not marked demo) also say it books on their own account. Then call answer_website with approve true only if they clearly agreed, otherwise approve false.
+- If payment is needed on a real partner, the customer pays in the browser window themselves; you never handle card or UPI details.
+- Never say it is booked until an update says it was booked with a reference.
+- While the website agent works, whenever the customer gives a new instruction or preference ("take the 9 PM one", "cheapest AC bus", "go back"),
+  or answers a "Website question", call tell_website with it in English. Do not call answer_website for these.
+- "Website update (progress only)" messages need just a few spoken words about what you are doing; never ask a question for them.
 """
+WEB_TOOLS: list[dict[str, Any]] = [
+    {'name': 'offer_partners', 'description': 'List the partner websites that can book this kind of request, and show them on the customer\'s screen.',
+     'parameters': {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['table', 'cab', 'bus']}}, 'required': ['kind']}},
+    {'name': 'book_on_website', 'description': 'Start the browser agent on the partner website the customer chose, while the customer watches.',
+     'parameters': {'type': 'object', 'properties': {
+         'partner': {'type': 'string', 'description': 'Partner key from offer_partners.'},
+         'task': {'type': 'string', 'description': 'One complete English task with every detail the customer gave.'}},
+         'required': ['partner', 'task']}},
+    {'name': 'answer_website', 'description': 'Pass the customer\'s answer when a website update is waiting for approval. Use approve true only after a clear yes.',
+     'parameters': {'type': 'object', 'properties': {'approve': {'type': 'boolean'}}, 'required': ['approve']}},
+    {'name': 'tell_website', 'description': 'Pass what the customer just said to the website agent while it works: an answer to its question, or a new instruction or preference.',
+     'parameters': {'type': 'object', 'properties': {'message': {'type': 'string', 'description': 'The customer\'s words, in English.'}}, 'required': ['message']}},
+]
 
 
-def live_config(area: str) -> dict[str, Any]:
+def live_config(area: str, web: bool = False) -> dict[str, Any]:
     region = rules.region(area)
     caller = (f'This caller is in {area}, {region}. Cab places in {region}: {", ".join(partners.PLACES[region])}. '
               f'If a ticket request names only the destination, the origin is {partners.HOME_CITY[region]}.')
     vocabulary = ['geyser', 'haan', 'aamaa', 'nahi', 'illa', 'baje', *rules.AREAS, *partners.ALL_PLACES, *partners.CITIES]
+    declarations = DECLARATIONS + (WEB_TOOLS if web else [])
     return {
         'response_modalities': ['AUDIO'],
         'system_instruction': f'{SYSTEM}\n{caller}',
-        'tools': [{'function_declarations': [{**item, 'behavior': 'BLOCKING'} for item in DECLARATIONS]}],
+        'tools': [{'function_declarations': [{**item, 'behavior': 'BLOCKING'} for item in declarations]}],
         'input_audio_transcription': {'language_codes': ['en-IN', 'hi-IN', 'ta-IN'], 'custom_vocabulary': list(dict.fromkeys(vocabulary))},
         'output_audio_transcription': {},
     }
@@ -77,15 +116,32 @@ def gemini_connect() -> Connect:
 class Call:
     """One phone-call-like conversation: transcript bookkeeping, tool execution and timing."""
 
-    def __init__(self, ws: WebSocket, desk: Desk, live: Any, session_id: str, language: str, area: str):
+    def __init__(self, ws: WebSocket, desk: Desk, live: Any, session_id: str, language: str, area: str, agents: Any = None, device: str = '', helper: bool = False):
         self.ws, self.desk, self.live = ws, desk, live
         self.session_id, self.language, self.area = session_id, language, area
+        self.agents, self.device = agents, device
+        # The GharSaathi helper in the customer's Chrome, reached through this call's page.
+        self.bridge: Any = None
+        if helper and agents is not None:
+            from .helper import Bridge
+            self.bridge = Bridge(self.send)
+        # The browser agent run started from this call, if any.
+        self.web: Any = None
+        self.web_lock = asyncio.Lock()
+        self.web_runner: asyncio.Task[None] | None = None
+        self.web_site: Any = None
+        self.web_session = ''
+        self.web_pending: str | None = None
+        self.web_asked = 0
+        self.web_question = False
+        self.web_narrated = 0.0
         self.heard = ''
         self.said = ''
         self.last_heard = 0.0
         self.replying = False
         self.reply_ms: int | None = None
         self.noise = 0.0
+        self.client_at = time.monotonic()
         self.tasks: set[asyncio.Task[None]] = set()
 
     async def send(self, event: dict[str, Any]) -> None:
@@ -119,6 +175,7 @@ class Call:
                 return
             if (chunk := message.get('bytes')) is not None:
                 if 0 < len(chunk) <= MAX_AUDIO_CHUNK and len(chunk) % 2 == 0:
+                    self.client_at = time.monotonic()
                     await self.live.send_realtime_input(audio=types.Blob(data=chunk, mime_type='audio/pcm;rate=16000'))
                 continue
             try:
@@ -129,6 +186,7 @@ class Call:
                 case 'text':
                     text = str(data.get('text', '')).strip()[:MAX_TEXT]
                     if text:
+                        self.client_at = time.monotonic()
                         self.heard += ' ' + text
                         self.last_heard = time.perf_counter()
                         await self.commit_customer()
@@ -139,6 +197,16 @@ class Call:
                 case 'noise':
                     with contextlib.suppress(TypeError, ValueError):
                         self.noise = min(1.0, max(0.0, float(data.get('level', 0))))
+                # Typed on screen and handed to the browser agent; never sent to Gemini.
+                case 'agent_answer':
+                    if self.web and data.get('kind') in ('phone', 'otp', 'takeover'):
+                        await self.web.answers.put({'type': 'answer', 'kind': data['kind'], 'value': str(data.get('value', ''))[:200]})
+                case 'agent_stop':
+                    if self.web:
+                        self.web.stop.set()
+                case 'browser_result':
+                    if self.bridge:
+                        self.bridge.handle(data)
                 case 'stop':
                     return
 
@@ -183,15 +251,24 @@ class Call:
         responses = []
         for call in calls:
             args = dict(call.args or {})
-            if call.name == 'confirm_booking' and not self.heard.strip():
+            if call.name in ('confirm_booking', 'answer_website') and not self.heard.strip():
                 # The model can hear "haan" slightly before its transcript arrives.
                 deadline = time.perf_counter() + TRANSCRIPT_GRACE_S
                 while not self.heard.strip() and time.perf_counter() < deadline:
                     await asyncio.sleep(0.1)
             await self.commit_customer()
-            if call.name == 'classify_issue' and (await asyncio.to_thread(self.desk.session, self.session_id))['phase'] in CLOSED:
-                self.session_id = (await asyncio.to_thread(self.desk.start_session, self.language, self.area))['id']
-            result = await asyncio.to_thread(dispatch, self.desk, self.session_id, call.name or '', args)
+            if call.name == 'offer_partners':
+                result = await self.offer_partners(str(args.get('kind', 'table')))
+            elif call.name == 'book_on_website':
+                result = await self.book_on_website(str(args.get('partner', 'dineout')), str(args.get('task', '')).strip()[:300])
+            elif call.name == 'tell_website':
+                result = await self.tell_website(str(args.get('message', '')).strip()[:300])
+            elif call.name == 'answer_website':
+                result = await self.answer_website(bool(args.get('approve')))
+            else:
+                if call.name == 'classify_issue' and (await asyncio.to_thread(self.desk.session, self.session_id))['phase'] in CLOSED:
+                    self.session_id = (await asyncio.to_thread(self.desk.start_session, self.language, self.area))['id']
+                result = await asyncio.to_thread(dispatch, self.desk, self.session_id, call.name or '', args)
             await self.send({'type': 'tool', 'name': call.name, 'args': _redact(args), 'result': _redact(result)})
             responses.append(types.FunctionResponse(id=call.id, name=call.name, response=result))
             if call.name == 'get_quote' and result.get('needs_approval'):
@@ -200,6 +277,127 @@ class Call:
                 watcher.add_done_callback(self.tasks.discard)
         await self.snapshot()
         await self.live.send_tool_response(function_responses=responses)
+
+    # Browser agent, started and approved from the call
+
+    async def keep_alive(self) -> None:
+        while True:
+            await asyncio.sleep(KEEPALIVE_S / 3)
+            if self.web and time.monotonic() - self.client_at > KEEPALIVE_S:
+                self.client_at = time.monotonic()
+                with contextlib.suppress(Exception):
+                    await self.live.send_realtime_input(audio=types.Blob(data=SILENCE, mime_type='audio/pcm;rate=16000'))
+
+    async def tell(self, note: str) -> None:
+        with contextlib.suppress(Exception):
+            await self.live.send_client_content(turns=[{'role': 'user', 'parts': [{'text': note}]}], turn_complete=True)
+
+    async def offer_partners(self, kind: str) -> dict[str, Any]:
+        from .browser_agent import REAL
+        if not self.agents:
+            return {'error': 'Website booking is not available right now.'}
+        listed = [{**item, 'available': self.bridge is not None if item['real'] else item['available']} for item in self.agents.catalogue(self.device)
+                  if item['kind'] == kind and (not item['real'] or item['key'] in REAL)]
+        if kind in ('cab', 'bus'):
+            listed.append({'key': 'gharsaathi', 'name': 'GharSaathi partners (demo)', 'kind': kind, 'host': '', 'real': False, 'local': False, 'available': True, 'saved_login': False})
+        await self.send({'type': 'agent', 'event': {'type': 'choose', 'kind': kind, 'partners': listed}})
+        return {'partners': [{'key': item['key'], 'name': item['name'] + ('' if item['available'] else ' (needs the GharSaathi helper in the customer\'s Chrome)')} for item in listed],
+                'next': 'Offer the available choices unless the customer already named a partner. Never choose a demo partner for them.'}
+
+    async def book_on_website(self, partner: str, task: str) -> dict[str, Any]:
+        async with self.web_lock:
+            return await self._start_website(partner, task)
+
+    async def _start_website(self, partner: str, task: str) -> dict[str, Any]:
+        from . import browser_agent
+        if not self.agents:
+            return {'error': 'Website booking is not available right now.'}
+        # A real partner opens in the customer's own Chrome when the helper is there.
+        site = browser_agent.REAL.get(partner) if self.bridge else None
+        site = site or self.agents.sites.get(partner)
+        if not site or (site.real and (not self.bridge or partner not in browser_agent.REAL)):
+            if partner in browser_agent.REAL:
+                return {'error': f'{browser_agent.REAL[partner].name} needs the GharSaathi helper with single-window support. Ask them to install or update it once and refresh Studio, or offer a demo partner.'}
+            return {'error': 'Unknown partner. Use a key from offer_partners.'}
+        if self.web or (self.web_runner and not self.web_runner.done()):
+            return {'error': 'A website booking is already in progress. Wait for its update.'}
+        if not task:
+            return {'error': 'Give one complete task with every detail the customer gave.'}
+        if (await asyncio.to_thread(self.desk.session, self.session_id))['phase'] not in ('listening', 'clarify'):
+            self.session_id = (await asyncio.to_thread(self.desk.start_session, self.language, self.area))['id']
+        self.web_session, self.web_site, self.web = self.session_id, site, browser_agent.Control()
+        category = {'cab': 'Cab', 'bus': 'Bus'}.get(site.kind, 'Restaurant table')
+        await asyncio.to_thread(self.desk.web_started, self.session_id, site.name, task, category)
+        runner = asyncio.create_task(browser_agent.execute(self.agents, site, self.device, task, self.on_web, self.web, self.area, self.bridge))
+        self.web_runner = runner
+        self.tasks.add(runner)
+        runner.add_done_callback(self.tasks.discard)
+        return {'started': True, 'site': site.name,
+                'next': f'Say in one short sentence that you are opening {site.name} on their screen, then wait for website updates.'}
+
+    async def tell_website(self, message: str) -> dict[str, Any]:
+        if not self.web:
+            return {'error': 'No website task is running. Start one with book_on_website.'}
+        if not message:
+            return {'error': 'Pass the customer\'s words.'}
+        if self.web_question:
+            self.web_question = False
+            await self.web.answers.put({'type': 'answer', 'kind': 'choice', 'value': message})
+        else:
+            self.web.instructions.append(message)
+        return {'ok': True, 'next': 'Say in a few words that you are doing it, then wait for website updates.'}
+
+    async def answer_website(self, approve: bool) -> dict[str, Any]:
+        if not self.web or not self.web_pending:
+            return {'error': 'Nothing on the website is waiting for an answer.'}
+        if approve and not await asyncio.to_thread(self.desk.customer_said_yes, self.web_session, self.web_asked):
+            return {'error': 'The customer has not clearly said yes yet. Read the summary again and wait for a clear yes.'}
+        kind, self.web_pending = self.web_pending, None
+        await self.web.answers.put({'type': 'answer', 'kind': kind, 'value': 'yes' if approve else 'no'})
+        return {'ok': True, 'next': 'Say only that you are confirming it on the website now. Do not say it is booked until a website update says so.' if approve else 'Tell the customer nothing was booked.'}
+
+    async def on_web(self, event: dict[str, Any]) -> None:
+        await self.send({'type': 'agent', 'event': event})
+        kind, session = event.get('type'), self.web_session
+        if kind == 'ask':
+            ask = event.get('kind')
+            if ask in ('phone', 'otp'):
+                await self.tell(f'Website update: the website needs the customer\'s {"mobile number" if ask == "phone" else "OTP"}. Ask them to type it in the box on screen, not to say it aloud.')
+            elif ask == 'choice':
+                self.web_question = True
+                await self.tell(f'Website question for the customer: {event.get("reason")} Ask it in their language and wait. Then call tell_website with their answer in English.')
+            elif ask in ('confirm', 'check'):
+                self.web_pending, self.web_asked = ask, self.desk.clock()
+                if ask == 'confirm':
+                    booking = event.get('booking') or {}
+                    price = booking.get('price')
+                    await asyncio.to_thread(self.desk.web_review, session, str(booking.get('venue') or self.web_site.name), str(booking.get('when') or ''), booking.get('guests'),
+                                            price if isinstance(price, int) else None, str(booking.get('from_place') or ''), str(booking.get('to_place') or ''))
+                    await self.snapshot()
+                    real = ' This books on their real account.' if self.web_site.real else ''
+                    await self.tell(f'Website update: the booking is filled in and waiting for approval: {event.get("summary")}.{real} Read it to the customer in their language, ask for a clear yes, then call answer_website.')
+                else:
+                    await self.tell(f'Website update: before the next step the website agent needs the customer\'s OK: {event.get("summary")}. Ask them, then call answer_website.')
+            else:
+                await self.tell(f'Website update: the agent needs the customer\'s help: {event.get("reason")}. Ask them to use the box on screen.')
+        elif kind == 'step' and not self.web_pending and not self.web_question and time.monotonic() - self.web_narrated > NARRATE_S:
+            self.web_narrated = time.monotonic()
+            await self.tell(f'Website update (progress only): {event.get("intent")}. Say in a few words what you are doing on {self.web_site.name}. Do not ask anything.')
+        elif kind in ('done', 'error'):
+            summary = str(event.get('summary') or event.get('message') or '')
+            reference = event.get('reference')
+            booked = None
+            if kind == 'done' and not event.get('stopped') and reference:
+                with contextlib.suppress(Refused, NotFound):
+                    booked = await asyncio.to_thread(self.desk.web_booked, session, self.web_site.name, reference)
+            if not booked:
+                await asyncio.to_thread(self.desk.web_stopped, session, summary or 'The website booking stopped.')
+            self.web, self.web_pending, self.web_question = None, None, False
+            await self.snapshot()
+            if booked:
+                await self.tell(f'Website update: booked on {self.web_site.name} with reference {reference}. {summary} Tell the customer it is booked; the confirmation comes on WhatsApp.')
+            else:
+                await self.tell(f'Website update: {summary} Nothing was booked. Tell the customer briefly.')
 
     async def await_approval(self, session_id: str) -> None:
         while True:
@@ -239,7 +437,7 @@ class Lines:
             self.busy -= 1
 
 
-async def serve(ws: WebSocket, desk: Desk, connect: Callable[[], Connect], origins: list[str], lines: Lines) -> None:
+async def serve(ws: WebSocket, desk: Desk, connect: Callable[[], Connect], origins: list[str], lines: Lines, agents: Any = None) -> None:
     origin = ws.headers.get('origin', '')
     # The deployed site talks to its own host; anything else must be listed explicitly.
     same_site = urlsplit(origin).netloc == ws.headers.get('host') and urlsplit(origin).scheme in ('http', 'https')
@@ -250,15 +448,23 @@ async def serve(ws: WebSocket, desk: Desk, connect: Callable[[], Connect], origi
     try:
         start = await asyncio.wait_for(ws.receive_json(), 10)
         language, area = str(start.get('language', '')), str(start.get('area', ''))
+        # Lets a partner sign-in saved by the browser agent be reused on this device.
+        device = str(start.get('device', ''))
+        if not re.fullmatch(r'[A-Za-z0-9-]{16,64}', device):
+            device = secrets.token_hex(12)
         with lines.take():
             session = await asyncio.to_thread(desk.start_session, language, area)
-            async with connect()(live_config(area)) as live:
-                call = Call(ws, desk, live, session['id'], language, area)
+            async with connect()(live_config(area, web=agents is not None)) as live:
+                call = Call(ws, desk, live, session['id'], language, area, agents, device, start.get('helper') == 'background-tab-v1')
                 await call.send({'type': 'ready', 'session': session})
                 tasks = [asyncio.create_task(call.upstream()), asyncio.create_task(call.downstream())]
+                keeper = asyncio.create_task(call.keep_alive())
+                call.tasks.add(keeper)
                 done, pending = await asyncio.wait(tasks, timeout=MAX_CALL_SECONDS, return_when=asyncio.FIRST_COMPLETED)
                 for task in [*pending, *call.tasks]:
                     task.cancel()
+                if call.bridge:
+                    call.bridge.close()
                 for task in done:
                     if task.exception():
                         raise task.exception()  # type: ignore[misc]

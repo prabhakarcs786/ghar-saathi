@@ -3,6 +3,8 @@ import { AnimatePresence, motion } from 'motion/react'
 import { ArrowDownToLine, ArrowUpRight, AudioLines, BusFront, CalendarClock, CarTaxiFront, Check, ChevronDown, CircleDollarSign, ClipboardList, Clock3, Copy, FileText, Globe2, Keyboard, LockKeyhole, MapPin, MessageSquareText, Mic, Plane, Plus, Radio, Route, Send, ShieldCheck, Snowflake, Sparkles, Square, TrainFront, UserRound, Users, UtensilsCrossed, Volume2, VolumeX, Waves, Wrench, Zap } from 'lucide-react'
 import { Waveform } from './Waveform'
 import { Orb } from './Orb'
+import { SaathiBrowser } from './SaathiBrowser'
+import type { AgentSite, AskKind, WebView } from './agent'
 import type { VoiceMode } from './main'
 import { customerPhone, describe, phaseLabel, presets, priceLabel, progressing, quote, regionOf, sampleFor, showsArea, turnLatency, verticalOf, type Area, type Caption, type Category, type Language, type Phase, type Session, type Vertical } from './demo'
 
@@ -11,6 +13,7 @@ const modeLabel: Record<VoiceMode, string> = { sim: 'Simulated', live: 'Browser 
 const lineQuality = (voice: VoiceUI) => voice.mode === 'sim' ? (voice.noisy ? 'Noisy line · simulated' : undefined) : !voice.listening ? undefined : voice.noise > 0.2 ? 'Noisy line' : voice.noise > 0.08 ? 'Some background noise' : 'Clear line'
 function TurnTags({ captions, index }: { captions: Caption[]; index: number }) {
   const item = captions[index], ms = turnLatency(captions, index)
+  if (!item) return null
   const tags = [
     item.who === 'You' && item.lang && <span className="turn-tag lang" key="lang">{item.lang} · {Math.round((item.confidence ?? 0) * 100)}%</span>,
     item.clarity !== undefined && item.clarity < 0.85 && <span className={'turn-tag ' + (item.clarity < 0.6 ? 'cut' : 'time')} key="heard" title="Speech recognition confidence">Heard {Math.round(item.clarity * 100)}%</span>,
@@ -45,6 +48,7 @@ export const stamp = (value: number) => new Date(value).toLocaleTimeString('en-G
 interface Props {
   session?: Session; language: Language; area: Area; sound: boolean; paused: boolean; voice: VoiceUI; toggleSound: () => void; onStart: (text: string) => void;
   onType: () => void; onCancel: () => void; onConfirm: () => void; onSlot: () => void; onNew: () => void; onOps: () => void; onReply: (text: string) => void;
+  web: WebView; onWebStart: (task: string, site?: AgentSite) => void; onWebPick: (site: AgentSite) => void; onWebAnswer: (kind: AskKind, value: string) => void; onWebStop: () => void;
 }
 const heroText: Record<string, string> = {
   listening: 'Listening to your request.', matching: 'Finding a local pro.', pricing: 'Checking your estimate.', drafting: 'Preparing your booking.',
@@ -111,11 +115,12 @@ export function Studio(props: Props) {
         <div className="console-controls">
           <span className="mic-wrap">
           {live ? <button className={'button mic' + (voice.listening ? ' hot' : '')} onClick={voice.onTalk} aria-pressed={voice.listening} disabled={!voice.supported || voice.starting}><Mic size={17} />{gemini ? (voice.listening ? 'End call' : voice.starting ? 'Connecting…' : 'Call Saathi') : voice.listening ? 'Stop listening' : voice.starting ? 'Starting mic…' : 'Tap to talk'}</button>
-            : !session ? <button className="button mic" onClick={() => props.onStart(sampleFor(language, 0, area))}><Mic size={17} />Start session</button>
+            : !session ? <button className="button mic" onClick={() => props.onWebStart('')} disabled={voice.starting}><Mic size={17} />Call Saathi</button>
             : context && <button className="button mic" onClick={context.run}><context.icon size={context.icon === Square ? 14 : 17} />{context.label}</button>}
           </span>
           <span className={'level' + (live && voice.listening ? ' mic' : isBusy ? ' on' : '')} aria-hidden="true">{Array.from({ length: 9 }, (_, index) => <i key={index} style={{ animationDelay: `${(index % 5) * -0.17}s`, '--k': [0.5, 0.8, 1, 0.7, 0.9, 0.6, 1, 0.75, 0.55][index] } as CSSProperties} />)}</span>
           {live && context && <button className="type-action" onClick={context.run}><context.icon size={16} /><span>{context.label}</span></button>}
+          {!live && !session && <button className="type-action" onClick={() => props.onStart(sampleFor(language, 0, area))}>Start session</button>}
           {!live && <button className="type-action noise-toggle" onClick={() => voice.setNoisy(!voice.noisy)} aria-pressed={voice.noisy} title="Simulate a noisy phone line for new requests"><Waves size={17} /><span>Noisy line</span></button>}
           <button className="type-action" onClick={props.onType} title="Type a request"><Keyboard size={19} /><span>Type instead</span></button>
           {!gemini && <button className="audio-action" onClick={props.toggleSound} aria-pressed={sound} aria-label={sound ? 'Mute read-back' : 'Enable spoken read-back'} title={sound ? 'Mute read-back' : 'Enable spoken read-back'}>{sound ? <Volume2 size={18} /> : <VolumeX size={18} />}</button>}
@@ -145,6 +150,7 @@ export function Studio(props: Props) {
         </div>
       </section>
     </div>
+    <SaathiBrowser view={props.web} area={area} language={language} starting={voice.starting} inCall={gemini && voice.listening} onStart={props.onWebStart} onPick={props.onWebPick} onAnswer={props.onWebAnswer} onStop={props.onWebStop} />
     <section className="quick" aria-labelledby="quick-title"><div className="section-title"><span className="section-glyph"><Zap size={17}/></span><h2 id="quick-title">Quick requests</h2><div className="section-line"/><span className="small-code">{String(presets.length).padStart(2, '0')} PRESETS</span></div>
       <div className="request-grid">{presets.map((category, index) => { const Icon = icons[category]; return <button key={category} className={'request ' + categoryClass(category)} onPointerMove={tilt} onPointerLeave={untilt} onClick={() => props.onStart(sampleFor(language, index, area))}><span className="request-top"><span className="service-icon"><Icon size={21} strokeWidth={1.7}/></span><span className="request-kind" aria-hidden="true">{verticalName[verticalOf(category)]}</span><span className="request-lang" aria-hidden="true">{language}</span><ArrowUpRight size={16} className="request-arrow"/></span><strong>{category}</strong><span className="sample-quote">“{sampleFor(language, index, area)}”</span></button> })}</div>
     </section>

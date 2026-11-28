@@ -10,6 +10,8 @@ import '@fontsource/ibm-plex-mono/500.css'
 import { advance, areas, cancel, confirm, createSession, decide, interrupt, languages, progressing, regionOf, regions, reply, reschedule, samples, slotsFor, syncBookings, type Area, type Booking, type Language, type Session } from './demo'
 import { echoOf, listen, voiceSupported } from './voice'
 import { call, fromBackend, type BackendSession, type LiveCall } from './gemini'
+import { idleWeb, webStep, type AgentSite, type AskKind, type WebView } from './agent'
+import { onHelperFrame } from './helper'
 import { coordinatorKey, decideOnBackend, KeyRequired, useBackend } from './useBackend'
 import { Studio } from './Studio'
 import { Operations } from './Operations'
@@ -68,6 +70,7 @@ function App() {
   const [interim, setInterim] = useState('')
   const [noise, setNoise] = useState(0)
   const [noisy, setNoisy] = useState(false)
+  const [web, setWeb] = useState<WebView>(idleWeb)
   const stopVoice = useRef<(() => void) | null>(null)
   const liveCall = useRef<LiveCall | null>(null)
   const pendingText = useRef('')
@@ -99,6 +102,11 @@ function App() {
   }, [workspace.sessions])
   useEffect(() => { if (view !== 'studio') stopListening() }, [view])
   useEffect(() => () => stopVoice.current?.(), [])
+  // The helper streams the partner tab in the customer's own Chrome straight into Saathi's browser.
+  useEffect(() => {
+    onHelperFrame(frame => setWeb(previous => previous.state === 'running' && previous.helper ? { ...previous, frame } : previous))
+    return () => onHelperFrame(null)
+  }, [])
   const latest = session?.captions.at(-1)
   useEffect(() => {
     if (!sound || !session || session.source === 'gemini' || !latest || latest.who !== 'Saathi' || view !== 'studio' || !('speechSynthesis' in window)) return
@@ -184,6 +192,30 @@ function App() {
     start(clean, clarity)
   }
   voiceHandlers.current = { utter, bargeIn }
+  // Saathi's browser is always driven by a Gemini Live call, so the customer's own words decide each step.
+  function callSaathi(text: string) {
+    if (liveCall.current) { if (text) liveCall.current.say(text); return }
+    if (mode !== 'gemini') setVoiceMode('gemini')
+    pendingText.current = text
+    if (starting) return
+    setStarting(true)
+    void startGemini()
+  }
+  function webStart(task: string, site?: AgentSite) {
+    callSaathi(task && site ? `${task} Use ${site.name.replace(' (demo)', '')}.` : task)
+  }
+  function webAnswer(kind: AskKind, value: string) {
+    const decision = kind === 'confirm' || kind === 'check'
+    if (kind !== 'choice' && !decision) setWeb(previous => previous.ask ? { ...previous, ask: { ...previous.ask, sent: true } } : previous)
+    // Approvals and choices are the customer's own words in the call; the server checks a yes before the final click.
+    if (decision) sayLive(value === 'yes' ? (kind === 'confirm' ? 'Yes, book it on the website.' : 'Yes, go ahead with that step.') : 'No, do not book it.')
+    else if (kind === 'choice') sayLive(value)
+    else liveCall.current?.agentAnswer(kind, value)
+  }
+  function webStop() { liveCall.current?.agentStop() }
+  // Tapping a partner answers Saathi's question in the customer's own words.
+  function webPick(site: AgentSite) { if (liveCall.current) sayLive(`Use ${site.name.replace(' (demo)', '')}.`) }
+  const callEnded = (previous: WebView) => previous.state === 'running' && previous.via === 'call' ? webStep(previous, { type: 'error', message: 'The call ended, so Saathi stopped using the website. Nothing more was clicked.' }, 'call') : previous
   function stopListening() { stopVoice.current?.(); stopVoice.current = null; liveCall.current = null; setListening(false); setSpeaking(false); setInterim(''); setNoise(0) }
   async function startCall() {
     let ready = false
@@ -200,23 +232,24 @@ function App() {
       onNoise: setNoise,
       onStall: () => setNotice('Saathi didn’t answer. Say it again, type it, or end the call and start a new one.'),
       onError: setNotice,
-      onClose: () => { stopVoice.current = null; liveCall.current = null; setListening(false); setStarting(false); setSpeaking(false); setInterim(''); setNoise(0) },
+      onAgent: event => setWeb(previous => webStep(previous, event, 'call')),
+      onClose: () => { stopVoice.current = null; liveCall.current = null; setListening(false); setStarting(false); setSpeaking(false); setInterim(''); setNoise(0); setWeb(callEnded) },
     })
     liveCall.current = opened
     stopVoice.current = opened.stop
     flush()
   }
+  async function startGemini() {
+    try { await startCall() } catch (error) {
+      setStarting(false); pendingText.current = ''
+      setNotice(error instanceof Error && error.name === 'NotAllowedError' ? 'Microphone access was blocked. Allow it in your browser settings to talk to Saathi.' : 'Could not start the call. Check that the backend is running.')
+    }
+  }
   async function toggleTalk() {
     if (stopVoice.current) { stopListening(); return }
     if (starting) return
     setStarting(true)
-    if (mode === 'gemini') {
-      try { await startCall() } catch (error) {
-        setStarting(false); pendingText.current = ''
-        setNotice(error instanceof Error && error.name === 'NotAllowedError' ? 'Microphone access was blocked. Allow it in your browser settings to talk to Saathi.' : 'Could not start the call. Check that the backend is running.')
-      }
-      return
-    }
+    if (mode === 'gemini') { await startGemini(); return }
     try {
       stopVoice.current = await listen(workspace.language, {
         onInterim: text => { setInterim(text); if (text) voiceHandlers.current.bargeIn(text) },
@@ -250,7 +283,7 @@ function App() {
     <main id="main" className="main" tabIndex={-1}><div className="page-intro"><div><div className="overline workspace-label"><span className="short-rule"/>{view === 'studio' ? 'CUSTOMER WORKSPACE' : 'COORDINATOR WORKSPACE'}</div><h1>{view === 'studio' ? 'Voice Studio' : 'Operations'}</h1><p>{view === 'studio' ? 'Home services, tables and travel, one conversation away.' : 'A live view of your agent’s work, decisions and handoffs.'}</p></div>
       {view === 'studio' ? <div className="page-filters"><label className="location"><MapPin size={15}/><span className="sr-only">Service area for new sessions</span><select value={workspace.area} onChange={event => setWorkspace(previous => ({ ...previous, area: event.target.value as Area }))}>{regions.map(region => <optgroup key={region} label={region}>{areas.filter(area => regionOf(area) === region).map(area => <option key={area} value={area}>{area}, {region}</option>)}</optgroup>)}</select><ChevronDown size={12}/></label><span className="filter-divider"/><label className="language"><Globe2 size={16}/><span className="sr-only">Session language</span><select value={workspace.language} onChange={event => setWorkspace(previous => ({ ...previous, language: event.target.value as Language }))}>{languages.map(language => <option key={language}>{language}</option>)}</select><ChevronDown size={12}/></label></div> : <span className={'demo-badge' + (backend.online ? ' online-badge' : '')}><i/>{backend.online ? 'Live backend + demo data' : 'Simulated telemetry'}</span>}
     </div>
-    {view === 'studio' ? <Studio session={session} language={workspace.language} area={workspace.area} sound={sound} paused={paused} voice={{ mode, supported: mode === 'gemini' ? geminiSupported() : voiceSupported(), listening, starting, speaking, interim, noise, noisy, setNoisy, setMode: setVoiceMode, onTalk: () => { void toggleTalk() } }} onReply={text => utter(text)} toggleSound={() => { if (!('speechSynthesis' in window)) { setNotice('Speech playback is unavailable in this browser. Captions are enabled.'); return } said.current = ''; setSound(value => !value); if (sound) speechSynthesis.cancel() }} onStart={text => start(text, noisy ? 0.45 : 1)} onType={() => setDialog('type')} onCancel={() => setDialog('cancel')} onConfirm={() => { if (session?.source === 'gemini') sayLive('Yes, please confirm the booking.'); else if (session) update(session.id, item => confirm(item)) }} onSlot={() => setDialog('slot')} onNew={() => setWorkspace(previous => ({ ...previous, current: null }))} onOps={() => go('operations')}/> : <Operations sessions={allSessions} bookings={allBookings} paused={paused} backend={backend.online} onOpen={id => { setWorkspace(previous => ({ ...previous, current: id })); go('studio'); window.scrollTo({ top: 0 }) }} onDecide={approve} onPrice={id => { setEditing(id); setDialog('price') }}/>}
+    {view === 'studio' ? <Studio session={session} language={workspace.language} area={workspace.area} sound={sound} paused={paused} voice={{ mode, supported: mode === 'gemini' ? geminiSupported() : voiceSupported(), listening, starting, speaking, interim, noise, noisy, setNoisy, setMode: setVoiceMode, onTalk: () => { void toggleTalk() } }} onReply={text => utter(text)} toggleSound={() => { if (!('speechSynthesis' in window)) { setNotice('Speech playback is unavailable in this browser. Captions are enabled.'); return } said.current = ''; setSound(value => !value); if (sound) speechSynthesis.cancel() }} onStart={text => start(text, noisy ? 0.45 : 1)} onType={() => setDialog('type')} onCancel={() => setDialog('cancel')} onConfirm={() => { if (session?.source === 'gemini') sayLive('Yes, please confirm the booking.'); else if (session) update(session.id, item => confirm(item)) }} onSlot={() => setDialog('slot')} onNew={() => setWorkspace(previous => ({ ...previous, current: null }))} onOps={() => go('operations')} web={web} onWebStart={webStart} onWebPick={webPick} onWebAnswer={webAnswer} onWebStop={webStop}/> : <Operations sessions={allSessions} bookings={allBookings} paused={paused} backend={backend.online} onOpen={id => { setWorkspace(previous => ({ ...previous, current: id })); go('studio'); window.scrollTo({ top: 0 }) }} onDecide={approve} onPrice={id => { setEditing(id); setDialog('price') }}/>}
     </main>}<footer className="footer"><div><AudioLines size={15}/><strong>GharSaathi</strong><span className="footer-slash">/</span>Voice workspace</div><span><i/>Interactive demo</span></footer>
     {dialog === 'type' && <Modal title={session?.phase === 'clarify' ? 'Add a request detail' : 'Type a request'} close={close}><form onSubmit={typeRequest}><label className="form-field">Your request<textarea name="request" autoFocus required maxLength={280} placeholder="My kitchen tap is leaking…" rows={3}/></label><div className="form-meta"><span>{workspace.language}</span><span>{workspace.area}</span></div><button className="button primary"><Send size={15}/>Send request</button></form></Modal>}
     {dialog === 'slot' && session && <Modal title="Change time slot" close={close}><form onSubmit={event => { event.preventDefault(); const slot = String(new FormData(event.currentTarget).get('slot')); if (session.source === 'gemini') { sayLive(`Please change the time to ${slot}.`); return } update(session.id, item => reschedule(item, slot)); close() }}><fieldset className="slot-list"><legend>Available demo slots</legend>{slotsFor(session.category).map(slot => <label key={slot}><input type="radio" name="slot" value={slot} defaultChecked={slot === session.slot}/>{slot}</label>)}</fieldset><button className="button primary"><Check size={16}/>Update draft</button></form></Modal>}

@@ -218,6 +218,171 @@ test('Delhi NCR: picking a Delhi area switches presets, partners and the city sh
   await page.screenshot({ path: info.outputPath('delhi-cab.png') })
 })
 
+const catalogue = (saved = false) => [
+  { key: 'dineout', name: 'Saathi Dineout (demo)', kind: 'table', host: '127.0.0.1', real: false, local: false, available: true, saved_login: saved },
+  { key: 'zomato', name: 'Zomato', kind: 'table', host: 'zomato.com', real: true, local: true, available: false, saved_login: false },
+  { key: 'uber', name: 'Uber', kind: 'cab', host: 'm.uber.com', real: true, local: true, available: false, saved_login: false },
+]
+const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+
+test('saathi browser is voice-first: a task starts a Gemini Live call, the agent asks on the call, spoken words steer it, and Stop reaches it', async ({ page }, info) => {
+  test.setTimeout(60_000)
+  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
+  const now = Date.now()
+  const live = { id: 'GS-3101', language: 'English', area: 'Indiranagar', phase: 'listening', issue: null, category: null, provider: null, price_low: null, price_high: null, slot: null,
+    emergency: false, assisted: false, reason: null, duplicate_of: null, created: now, updated: now, details: {}, turns: [] as object[], events: [] as object[] }
+  const said: string[] = [], controls: string[] = []
+  await page.route('**/api/agent/sites**', route => route.fulfill({ json: catalogue(true) }))
+  await page.routeWebSocket('**/api/agent', ws => { ws.close(); throw new Error('the typed agent path must not be used') })
+  await page.routeWebSocket('**/api/live', ws => {
+    const send = (event: object) => ws.send(JSON.stringify(event))
+    const agent = (event: object) => send({ type: 'agent', event })
+    ws.onMessage(message => {
+      if (typeof message !== 'string') return
+      const data = JSON.parse(message)
+      if (!data.type) { send({ type: 'ready', session: live }); return }
+      if (data.type === 'agent_stop') { controls.push('stop'); agent({ type: 'done', summary: 'Stopped. Nothing more was clicked.', stopped: true }); return }
+      if (data.type !== 'text') return
+      said.push(data.text)
+      if (said.length === 1) {
+        send({ type: 'tool', name: 'book_on_website', args: { partner: 'dineout', task: data.text }, result: { started: true } })
+        agent({ type: 'opening', site: 'Saathi Dineout (demo)', key: 'dineout', host: '127.0.0.1', real: false, task: 'Book a table at Malgudi Mess for 2 tonight at 8' })
+        agent({ type: 'started', site: 'Saathi Dineout (demo)', key: 'dineout', host: '127.0.0.1', real: false, saved_login: true, task: 'Book a table at Malgudi Mess for 2 tonight at 8' })
+        agent({ type: 'frame', image: pixel, url: 'http://127.0.0.1:8080/partner/dineout/r/malgudi-mess' })
+        agent({ type: 'step', action: 'click', intent: 'Open the time slots', x: 400, y: 300 })
+        agent({ type: 'ask', kind: 'choice', reason: 'Which slot: 8:00 PM or 8:30 PM?' })
+      } else if (said.length === 2) {
+        send({ type: 'tool', name: 'tell_website', args: { message: data.text }, result: { ok: true } })
+        agent({ type: 'status', text: `You said: ${data.text}` })
+      }
+    })
+  })
+
+  await page.goto('/#studio')
+  await expect(page.getByRole('button', { name: 'Simulated' })).toHaveAttribute('aria-pressed', 'true')
+  const browser = page.getByRole('region', { name: /Saathi.s browser/ })
+  await expect(browser.getByRole('heading', { name: 'Partners Saathi can book on' })).toBeVisible()
+  await expect(browser.getByRole('button', { name: /Zomato/ })).toBeDisabled()
+  await expect(browser.getByRole('button', { name: /Zomato/ })).toContainText('Needs the helper')
+  await browser.locator('.sbrowser-tile', { hasText: 'Saathi Dineout' }).click()
+  await expect(browser.getByRole('button', { name: 'Talk to Saathi' })).toBeVisible()
+  await page.locator('#sbrowser-task').fill('Book a table at Malgudi Mess for 2 tonight at 8.')
+  await browser.getByRole('button', { name: 'Ask Saathi' }).click()
+  await expect(page.getByRole('button', { name: 'Gemini Live' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'End call' })).toBeVisible({ timeout: 15_000 })
+  await expect.poll(() => said[0]).toBe('Book a table at Malgudi Mess for 2 tonight at 8. Use Saathi Dineout.')
+  const question = browser.getByRole('alertdialog', { name: 'Saathi is asking you' })
+  await expect(question).toContainText('Which slot: 8:00 PM or 8:30 PM?')
+  await expect(question).toContainText('answer out loud')
+  await page.screenshot({ path: info.outputPath('saathi-browser-voice-question.png'), fullPage: true })
+  await question.getByRole('textbox', { name: 'Your answer' }).fill('The 8:30 one, window table')
+  await question.getByRole('button', { name: 'Send' }).click()
+  await expect.poll(() => said[1]).toBe('The 8:30 one, window table')
+  await expect(browser.locator('.agent-log')).toContainText('You said: The 8:30 one, window table')
+  await browser.locator('.sbrowser-stop').click()
+  await expect(browser.locator('.agent-result.bad')).toContainText('Nothing more was clicked')
+  expect(controls).toEqual(['stop'])
+  await page.getByRole('button', { name: 'End call' }).click()
+  expect(errors).toEqual([])
+})
+
+test('saathi browser on a call: Saathi opens the website from the conversation, number and OTP bypass Gemini, and the spoken yes books it', async ({ page }, info) => {
+  test.setTimeout(60_000)
+  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
+  const now = Date.now()
+  const live = { id: 'GS-3001', language: 'Hinglish', area: 'Indiranagar', phase: 'listening', issue: null as string | null, category: null as string | null, provider: null as string | null, price_low: null as number | null, price_high: null as number | null, slot: null as string | null,
+    emergency: false, assisted: false, reason: null, duplicate_of: null, created: now, updated: now, details: {}, turns: [] as object[], events: [] as object[] }
+  const said: string[] = [], answers: object[] = []
+  let start: Record<string, unknown> = {}
+  await page.route('**/api/agent/sites**', route => route.fulfill({ json: catalogue() }))
+  await page.routeWebSocket('**/api/live', ws => {
+    const send = (event: object) => ws.send(JSON.stringify(event))
+    const agent = (event: object) => send({ type: 'agent', event })
+    ws.onMessage(message => {
+      if (typeof message !== 'string') return
+      const data = JSON.parse(message)
+      if (!data.type) { start = data; send({ type: 'ready', session: live }); return }
+      if (data.type === 'agent_answer') {
+        answers.push(data)
+        if (data.kind === 'phone') { agent({ type: 'status', text: 'Mobile number entered by you' }); agent({ type: 'ask', kind: 'otp', reason: 'Enter the OTP.', sms: 'Saathi Dineout: 482913 is your OTP to sign in. Do not share it.' }) }
+        if (data.kind === 'otp') {
+          agent({ type: 'status', text: 'OTP entered by you' })
+          agent({ type: 'step', action: 'click', intent: 'Open Malgudi Mess', x: 300, y: 420 })
+          Object.assign(live, { phase: 'review', category: 'Restaurant table', provider: 'Malgudi Mess', slot: 'Tomorrow, 8:00 PM', details: { party_size: 4 }, price_low: 0, price_high: 0 })
+          send({ type: 'session', session: live })
+          agent({ type: 'ask', kind: 'confirm', summary: 'Malgudi Mess, Tomorrow 8:00 PM, 4 guests, free booking', booking: { venue: 'Malgudi Mess', when: 'Tomorrow, 8:00 PM', guests: 4 } })
+        }
+        return
+      }
+      if (data.type !== 'text') return
+      said.push(data.text)
+      if (said.length === 1) {
+        send({ type: 'caption', who: 'customer', text: data.text, final: true })
+        send({ type: 'tool', name: 'offer_partners', args: { kind: 'table' }, result: {} })
+        agent({ type: 'choose', kind: 'table', partners: catalogue().filter(item => item.kind === 'table') })
+      } else if (said.length === 2) {
+        send({ type: 'tool', name: 'book_on_website', args: { partner: 'dineout', task: 'Book a table at Malgudi Mess for 4 people tomorrow at 8 PM' }, result: { started: true } })
+        Object.assign(live, { phase: 'matching', category: 'Restaurant table' })
+        send({ type: 'session', session: live })
+        agent({ type: 'opening', site: 'Saathi Dineout (demo)', key: 'dineout', host: '127.0.0.1', real: false, task: 'Book a table at Malgudi Mess for 4 people tomorrow at 8 PM' })
+        agent({ type: 'started', site: 'Saathi Dineout (demo)', key: 'dineout', host: '127.0.0.1', real: false, saved_login: false, task: 'Book a table at Malgudi Mess for 4 people tomorrow at 8 PM' })
+        agent({ type: 'frame', image: pixel, url: 'http://127.0.0.1:8080/partner/dineout/login' })
+        agent({ type: 'step', action: 'click', intent: 'Click the mobile number field', x: 400, y: 300 })
+        agent({ type: 'ask', kind: 'phone', reason: 'Please enter your mobile number to sign in.' })
+      } else if (/^yes/i.test(data.text)) {
+        send({ type: 'tool', name: 'answer_website', args: { approve: true }, result: { ok: true } })
+        agent({ type: 'status', text: 'Approved by you' })
+        agent({ type: 'step', action: 'click', intent: 'Click Confirm booking', x: 500, y: 700 })
+        agent({ type: 'done', summary: 'Booked. Booking ID SDO-1001.', reference: 'SDO-1001' })
+        Object.assign(live, { phase: 'confirmed', events: [{ tool: 'web_booking', detail: 'Booked on Saathi Dineout (demo) · ref SDO-1001', ms: 3, status: 'done', at: now }] })
+        send({ type: 'session', session: live })
+      }
+    })
+  })
+
+  await page.goto('/#studio')
+  await page.getByRole('combobox', { name: 'Session language' }).selectOption('Hinglish')
+  await page.getByRole('button', { name: 'Gemini Live' }).click()
+  const browser = page.getByRole('region', { name: /Saathi.s browser/ })
+  await expect(browser.getByRole('heading', { name: 'Partners Saathi can book on' })).toBeVisible()
+  await expect(browser.locator('blockquote')).toContainText('Malgudi Mess mein kal raat 8 baje 4 logon ka table book karo.')
+  await page.locator('#sbrowser-task').fill('Malgudi Mess mein kal raat 8 baje 4 logon ka table book karo.')
+  await browser.getByRole('button', { name: 'Ask Saathi' }).click()
+  await expect(page.getByRole('button', { name: 'End call' })).toBeVisible({ timeout: 15_000 })
+  await expect.poll(() => said[0]).toBe('Malgudi Mess mein kal raat 8 baje 4 logon ka table book karo.')
+  expect(start.device).toMatch(/^[A-Za-z0-9-]{16,64}$/)
+  await expect(browser.getByRole('heading', { name: 'Which app should Saathi use for your table?' })).toBeVisible()
+  await expect(browser.locator('.sbrowser-pill')).toHaveText('Choose a partner')
+  await expect(browser.getByRole('button', { name: /Uber/ })).toHaveCount(0)
+  await page.screenshot({ path: info.outputPath('saathi-browser-call-choose.png'), fullPage: true })
+  await browser.getByRole('button', { name: /Saathi Dineout/ }).click()
+  await expect.poll(() => said[1]).toBe('Use Saathi Dineout.')
+  await expect(browser.getByRole('img', { name: /Live view/ })).toBeVisible()
+  await expect(browser.locator('.sbrowser-address')).toHaveText('127.0.0.1:5173/partner/dineout/login')
+  await expect(browser.locator('.sbrowser-pill')).toHaveText('Waiting for you')
+  await expect(browser).toContainText('Don’t say it aloud')
+  await browser.getByRole('textbox', { name: 'Type your mobile number' }).fill('98765 43210')
+  await browser.getByRole('button', { name: 'Type it in' }).click()
+  await browser.getByRole('textbox', { name: 'Type the OTP you received' }).fill('482913')
+  await browser.getByRole('button', { name: 'Type it in' }).click()
+  const approve = browser.getByRole('alertdialog', { name: 'Approve this booking?' })
+  await expect(approve).toContainText('Malgudi Mess, Tomorrow 8:00 PM, 4 guests')
+  await expect(approve).toContainText('Or just say “haan”')
+  await expect(page.locator('.field-value').filter({ hasText: 'Malgudi Mess' })).toBeVisible()
+  await page.screenshot({ path: info.outputPath('saathi-browser-call-approve.png'), fullPage: true })
+  await approve.getByRole('button', { name: 'Yes, book it' }).click()
+  await expect.poll(() => said[2]).toBe('Yes, book it on the website.')
+  await expect(browser.locator('.agent-result.ok')).toContainText('Booked · SDO-1001')
+  await expect(browser.locator('.agent-result.ok')).toContainText('WhatsApp')
+  await expect(page.locator('.confirmed-line')).toHaveText('GS-3001 confirmed')
+  expect(answers).toEqual([{ type: 'agent_answer', kind: 'phone', value: '98765 43210' }, { type: 'agent_answer', kind: 'otp', value: '482913' }])
+  expect(said.join(' ')).not.toMatch(/98765|482913/)
+  await page.screenshot({ path: info.outputPath('saathi-browser-call-booked.png'), fullPage: true })
+  await page.getByRole('button', { name: 'End call' }).click()
+  await expect(page.getByRole('button', { name: 'Call Saathi' })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test('confirmed bookings are written to the ledger, versioned, and the customer is notified', async ({ page }, info) => {
   const ledgerRow = () => page.locator('.ledger tbody tr').filter({ hasText: 'GS-1043' })
   await page.goto('/#studio')

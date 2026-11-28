@@ -68,6 +68,34 @@ Customer authentication and real partner integrations are still to come.
 
 [`app/partners.py`](backend/app/partners.py) holds one connector per vertical, all with the same small interface: required details, validation, matching, a quote, available slots, and a short description for the read-back. `HomeServices`, `Restaurants`, `Cabs` and `Tickets` (train, bus and flight) are demo stand-ins with fixed partners, prices and routes. Two regions are served: Bengaluru (Indiranagar, Koramangala, HSR Layout) and Delhi NCR (Connaught Place, Gurugram, Noida), each with its own home pros, restaurants and cab places; ticket routes start from Bengaluru or Delhi. Adding a city means adding its areas to `rules.REGIONS` and its partners here. Replacing one with a real reservation, cab or ticketing API changes only that class; the agent, the booking rules and the UI stay the same.
 
+### Saathi's browser
+
+For partners without an API, Saathi books on the partner's website itself, and you watch it happen in **Saathi's browser**, a live browser window in Voice Studio. It is driven by your voice. **Talk to Saathi** (or **Ask Saathi** with a typed task) always starts a Gemini Live call, from any voice mode. Ask for a table, cab or bus ("Malgudi Mess mein kal raat 8 baje 4 logon ka table book karo"). Saathi asks which partner to use and calls `book_on_website`. [`app/browser_agent.py`](backend/app/browser_agent.py) then opens the site and works through it with Gemini Computer Use (`gemini-3.5-flash-lite` first; change it with `GHARSAATHI_AGENT_MODELS`). The conversation goes both ways while it works:
+
+- **It asks you.** When there is a real choice (which slot, bus or car type), the agent asks. Saathi puts the question to you on the call, and your spoken answer goes back to the agent (`tell_website`).
+- **You steer it.** Say a new instruction at any time ("take the 9 PM one", "cheapest AC bus"). Saathi passes it on, and the agent follows it from its next step.
+- **It tells you.** Saathi says in a few words what it is doing, at most every 20 seconds, and reads the filled-in booking back. It books only after your spoken yes.
+
+These rules are enforced in code, not only in the prompt:
+
+- **Your own sign-in:** the model is never allowed to type into phone, OTP or password fields. You type your number and OTP into the window. The server enters them and masks them in every screenshot. They never reach Gemini Computer Use or Gemini Live.
+- **Approval before the final click:** a click on Confirm, Place order or Pay is refused until you approve a one-line summary, and one approval allows one click. On a call, `answer_website` is refused until the server's transcript holds your own clear yes, so Saathi can't approve for you.
+- **Stays on the site:** navigation off the partner website is blocked.
+- **Saved sign-in:** the sign-in is kept per browser (a random device id) so the next run skips the OTP; **Forget my sign-in** removes it.
+- **Same ledger:** a website booking from a call lands in the bookings ledger with the partner's reference, plus a WhatsApp notice.
+
+[`app/dineout.py`](backend/app/dineout.py) is **Saathi Dineout (demo)**, a stand-in restaurant website at `/partner/dineout/` with its own phone and OTP login. Its demo SMS is shown in the window.
+
+**Real partners: Zomato, Swiggy Dineout, Uber, Ola and redBus.** In Voice Studio, press **Call Saathi** and describe the trip or table. Name the partner in the same request or choose it conversationally. No tile or second start button is required. The partner runs in one background tab in Studio's existing Chrome window. Studio stays active for the live view, voice questions, and approval. Stop, hang up, or close Studio to release the tab. **Take over and stop Saathi** instead detaches the agent and switches to that same tab for manual sign-in or payment.
+
+Real partners require the **GharSaathi helper**, a small Chrome extension in [`extension/`](extension/). Version 1.2.1 can focus a visible restaurant search field even if a site's search button opens it without moving focus. Version 1.2.0 still connects, but lacks this recovery. To upgrade an unpacked helper, replace its files with the new download, click **Reload** for GharSaathi in `chrome://extensions`, then refresh Studio. The demo site needs no helper. One-time setup:
+1. Download it from the link in Saathi's browser (`/api/helper.zip`) and unzip it.
+2. In Chrome, open `chrome://extensions`, turn on Developer mode and choose **Load unpacked**.
+
+After installing, reload Studio. For an existing unpacked install, replace the old folder contents, click **Reload** on that extension in `chrome://extensions`, and reload Studio. A deployment alone cannot update an unpacked extension. Studio will not use the older window-opening helper or fall back to a headed browser. Chrome still shows its debugging notice while the helper works. The server sends only fixed partner operations through the Studio page ([`app/helper.py`](backend/app/helper.py)); a partner can still refuse automation. `GHARSAATHI_AGENT_REAL_SITES=1` enables the separate developer-only headed path for direct agent testing, not for Voice Studio.
+
+Automating a consumer website may break its terms of use. Use your own account, one booking at a time. `GHARSAATHI_AGENT_OWN_SITE` adds any other site for the local mode.
+
 The agent tools are not exposed over HTTP. Only the Gemini Live bridge calls them, inside the server. The HTTP API offers read-only views (`/api/sessions`, `/api/bookings`, `/api/approvals`, `/api/events`) and coordinator decisions (`POST /api/approvals/{id}`), which need the `X-Coordinator-Key` header.
 
 ### Gemini Live bridge
@@ -96,7 +124,9 @@ uv run pytest
 uv run uvicorn app.main:create_app --factory --port 8010 --env-file .env
 ```
 
-Settings live in `backend/.env`, which git ignores; `backend/.env.example` is the template. They are `GHARSAATHI_DB` (SQLite path, default `gharsaathi.db`), `GHARSAATHI_COORDINATOR_KEY` (coordinator actions are disabled without it) and `GHARSAATHI_ORIGINS` (allowed browser origins, default the Vite dev server). Add either `GEMINI_API_KEY` or the Vertex AI settings for the Gemini Live bridge. `GEMINI_LIVE_MODEL` picks the model (default `gemini-3.8-live`), and `GHARSAATHI_MAX_CALLS` caps simultaneous calls. The automated tests use a scripted stand-in for Gemini and need no key.
+Settings live in `backend/.env`, which git ignores; `backend/.env.example` is the template. Set `GEMINI_API_KEY` for Gemini Live voice (`GEMINI_LIVE_MODEL`, default `gemini-3.8-live`). For local website automation, the default `GHARSAATHI_AGENT_PROVIDER=developer` also uses that key. To use Vertex for **website decisions only**, set `GHARSAATHI_AGENT_PROVIDER=vertex`, `GHARSAATHI_VERTEX_PROJECT` and `GHARSAATHI_VERTEX_LOCATION=global`, and use Application Default Credentials. Do not set the SDK-wide `GOOGLE_GENAI_USE_VERTEXAI` for this split. A Vertex failure does not send the screenshot to the Developer API.
+
+`GHARSAATHI_DB` selects the SQLite path (default `gharsaathi.db`); `GHARSAATHI_COORDINATOR_KEY` enables coordinator actions; `GHARSAATHI_ORIGINS` controls allowed browser origins. `GHARSAATHI_MAX_CALLS` caps simultaneous calls. Automated tests need no API key.
 
 ## Deploy
 
@@ -107,4 +137,5 @@ Live demo: **https://gharsaathi-705406130795.asia-south1.run.app**, on Cloud Run
 - **Secrets:** the Gemini key and the coordinator key come from Secret Manager (`gharsaathi-gemini-key`, `gharsaathi-coordinator-key`). Only the runtime service account can read them, and `.env` files are never uploaded.
 - **Limits:** at most one instance runs, because the SQLite ledger and the call limits live inside it. It scales to zero when idle, so the first call after a quiet period takes a few seconds longer. Calls are capped at 3 at a time and `CALLS_PER_HOUR` (default 60) per hour to protect the Gemini bill.
 - **Data:** the ledger lives on the instance's own disk and starts empty whenever a new instance starts. That suits a demo; a production version would use Cloud SQL or Firestore.
-- **Redeploy after changes:** run `./deploy/cloudrun.sh`. To avoid cold starts during a live demo, run `MIN_INSTANCES=1 ./deploy/cloudrun.sh`, which keeps one instance always on at extra cost.
+- **Website AI:** the deployment uses the runtime service account (`roles/aiplatform.user`) and the global Vertex endpoint. Cloud Run remains in Mumbai; website inference is not region-pinned. Both configured models must support Computer Use, screenshots, and custom tools. After a transient failure, only the model decision is retried, not an executed website action. A decision has at most three attempts within 45 seconds.
+- **Redeploy the existing service:** run `./deploy/cloudrun.sh` with `gcloud` and `jq` installed. It tags a zero-traffic candidate and checks its health. Verify a real voice call and a search-only website action at the candidate URL before running the printed promotion command. To roll back, use the same traffic command with the previous revision name. To avoid cold starts during a live demo, set `MIN_INSTANCES=1` (additional cost).

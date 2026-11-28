@@ -274,3 +274,22 @@ def test_the_live_config_offers_blocking_tools_and_indian_language_transcription
     assert 'Koramangala' in config['system_instruction']
     assert config['input_audio_transcription']['language_codes'] == ['en-IN', 'hi-IN', 'ta-IN']
     types.LiveConnectConfig(**config)
+
+
+def test_a_quiet_call_is_kept_open_only_while_the_website_agent_works(monkeypatch):
+    from app import live as bridge
+    monkeypatch.setattr(bridge, 'KEEPALIVE_S', 0.15)
+
+    async def scenario() -> list[bytes]:
+        fake = FakeLive([])
+        call = bridge.Call(None, None, fake, 'GS-1', 'Hinglish', 'Indiranagar')  # type: ignore[arg-type]
+        keeper = asyncio.create_task(call.keep_alive())
+        await asyncio.sleep(0.4)
+        assert fake.audio == [], 'no keep-alive without a website run'
+        call.web = object()
+        await asyncio.sleep(0.5)
+        keeper.cancel()
+        return fake.audio
+
+    sent = asyncio.run(scenario())
+    assert sent and all(chunk == bridge.SILENCE for chunk in sent)

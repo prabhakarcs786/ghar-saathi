@@ -1,4 +1,6 @@
 import { detectLanguage, findCorrection, type Area, type Caption, type Language, type Phase, type Session } from './demo'
+import { deviceId, type AgentEvent, type AskKind } from './agent'
+import { helperReady, onHelperClosed, relay, stopHelperTab } from './helper'
 
 // Server-side session as returned by the GharSaathi backend.
 export interface BackendSession {
@@ -29,9 +31,9 @@ export function fromBackend(item: BackendSession): Session {
 }
 
 export const apiBase = (import.meta.env.VITE_API_BASE as string | undefined) ?? ''
-const socketUrl = () => {
+export const socketUrl = (path = '/api/live') => {
   const base = apiBase ? new URL(apiBase, location.href) : new URL(location.href)
-  return `${base.protocol === 'https:' ? 'wss' : 'ws'}://${base.host}/api/live`
+  return `${base.protocol === 'https:' ? 'wss' : 'ws'}://${base.host}${path}`
 }
 
 export interface LiveHandlers {
@@ -43,8 +45,9 @@ export interface LiveHandlers {
   onStall: () => void
   onError: (message: string) => void
   onClose: () => void
+  onAgent: (event: AgentEvent) => void
 }
-export interface LiveCall { say: (text: string) => void; stop: () => void }
+export interface LiveCall { say: (text: string) => void; stop: () => void; agentAnswer: (kind: AskKind, value: string) => void; agentStop: () => void }
 
 const INPUT_RATE = 16000, OUTPUT_RATE = 24000, BATCH = 1600, STALL_MS = 12000, END_OF_SPEECH_MS = 700
 const tapSource = `class Tap extends AudioWorkletProcessor { process(inputs) { const channel = inputs[0][0]; if (channel) this.port.postMessage(channel.slice(0)); return true } } registerProcessor('gs-tap', Tap)`
@@ -59,10 +62,18 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
   const root = document.documentElement
   let ended = false, ready = false, stall = 0, floor = 0, loud = 0, heardSpeech = false, reported = 0, playAt = 0
   const playing = new Set<AudioBufferSourceNode>()
+  let partnerActive = false
+  let handedOver = false
+  const stopPartner = () => {
+    if (partnerActive) stopHelperTab()
+    partnerActive = false
+  }
 
   const stop = () => {
     if (ended) return
     ended = true
+    onHelperClosed(null)
+    stopPartner()
     clearTimeout(stall)
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' }))
     socket.close()
@@ -74,6 +85,12 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
   const watch = () => { clearTimeout(stall); stall = window.setTimeout(() => { if (!ended) handlers.onStall() }, STALL_MS) }
   const heardBack = () => clearTimeout(stall)
   const send = (data: string | ArrayBuffer) => { if (socket.readyState === WebSocket.OPEN) socket.send(data) }
+  onHelperClosed(takeover => {
+    if (!partnerActive) return
+    handedOver = takeover
+    partnerActive = false
+    send(JSON.stringify({ type: 'agent_stop' }))
+  })
 
   const flush = () => { for (const source of playing) { try { source.stop() } catch { /* Already stopped. */ } } playing.clear(); playAt = 0; handlers.onSpeaking(false) }
   const play = (bytes: ArrayBuffer) => {
@@ -93,10 +110,11 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
     handlers.onSpeaking(true)
   }
 
-  socket.onopen = () => socket.send(JSON.stringify({ language, area }))
+  socket.onopen = () => socket.send(JSON.stringify({ language, area, device: deviceId(), helper: helperReady() ? 'background-tab-v1' : false }))
   socket.onerror = () => { if (!ended) { handlers.onError(ready ? 'The connection to Saathi was lost.' : 'Could not reach the GharSaathi backend. Start it with uvicorn on port 8010, then try again.'); stop() } }
   socket.onclose = () => { if (!ended) stop() }
   socket.onmessage = message => {
+    if (ended) return
     if (message.data instanceof ArrayBuffer) { heardBack(); play(message.data); return }
     const event = JSON.parse(message.data as string)
     switch (event.type) {
@@ -104,6 +122,17 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
       case 'session': handlers.onSession(event.session); break
       case 'caption': if (event.who === 'agent') heardBack(); handlers.onCaption(event.who, event.text, event.final); break
       case 'tool': heardBack(); break
+      case 'agent': {
+        const update = event.event as AgentEvent
+        if (update.type === 'opening') { partnerActive = !!update.helper; handedOver = false }
+        if (handedOver && (update.type === 'done' || update.type === 'error')) handlers.onAgent({ type: 'done', summary: 'You took over the partner tab. Saathi has stopped.' })
+        else handlers.onAgent(update)
+        break
+      }
+      case 'browser':
+        if (event.op !== 'release' && !partnerActive) send(JSON.stringify({ type: 'browser_result', id: event.id, ok: false, result: { closed: true }, error: 'The partner session has ended.' }))
+        else { if (event.op === 'release') partnerActive = false; relay(event, reply => send(JSON.stringify(reply))) }
+        break
       case 'interrupted': flush(); break
       case 'error': handlers.onError(event.message); stop(); break
     }
@@ -148,5 +177,8 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
   return {
     say: text => { const clean = text.trim().slice(0, 500); if (clean) { send(JSON.stringify({ type: 'text', text: clean })); watch() } },
     stop,
+    // Typed on screen and handed straight to the website; the server never passes it to Gemini.
+    agentAnswer: (kind, value) => send(JSON.stringify({ type: 'agent_answer', kind, value: value.slice(0, 200) })),
+    agentStop: () => { send(JSON.stringify({ type: 'agent_stop' })); stopPartner() },
   }
 }

@@ -1,13 +1,18 @@
 """HTTP API: read-only views for the dashboard and coordinator decisions. Agent tools run only inside the server."""
 import hmac
+import io
 import os
+import zipfile
+from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import dineout
+from .browser_agent import DEVICE, Agents, serve_agent, sites_from_env
 from .desk import Desk, NotFound, Refused
 from .live import Connect, Lines, gemini_connect, serve
 
@@ -18,7 +23,12 @@ class Decision(BaseModel):
     price_high: int | None = Field(default=None, gt=0)
 
 
-def create_app(desk: Desk | None = None, coordinator_key: str | None = None, connect: Connect | None = None) -> FastAPI:
+class Forget(BaseModel):
+    device: str = Field(pattern=DEVICE.pattern)
+    site: str = Field(max_length=20)
+
+
+def create_app(desk: Desk | None = None, coordinator_key: str | None = None, connect: Connect | None = None, agents: Agents | None = None) -> FastAPI:
     desk = desk or Desk(os.environ.get('GHARSAATHI_DB', 'gharsaathi.db'))
     key = coordinator_key if coordinator_key is not None else os.environ.get('GHARSAATHI_COORDINATOR_KEY', '')
     app = FastAPI(title='GharSaathi backend', version='0.1.0')
@@ -46,7 +56,46 @@ def create_app(desk: Desk | None = None, coordinator_key: str | None = None, con
 
     @app.websocket('/api/live')
     async def live(ws: WebSocket) -> None:
-        await serve(ws, desk, live_connector, origins, lines)
+        await serve(ws, desk, live_connector, origins, lines, agents)
+
+    agents = agents or Agents(
+        sites_from_env(os.environ.get('PORT', '8010')),
+        [m for m in os.environ.get('GHARSAATHI_AGENT_MODELS', 'gemini-3.5-flash-lite,gemini-3.8-flash').split(',') if m],
+        Lines(int(os.environ.get('GHARSAATHI_AGENT_MAX_RUNS', '2')), int(os.environ.get('GHARSAATHI_AGENT_RUNS_PER_HOUR', '30'))),
+        Path(os.environ.get('GHARSAATHI_AGENT_PROFILE_DIR', str(Path.home() / '.gharsaathi' / 'browser-profiles'))),
+    )
+    app.state.agents = agents
+    app.include_router(dineout.router())
+
+    @app.websocket('/api/agent')
+    async def agent(ws: WebSocket) -> None:
+        await serve_agent(ws, agents, origins)
+
+    @app.get('/api/agent/sites')
+    def agent_sites(device: str = '') -> list[dict[str, Any]]:
+        return agents.catalogue(device if DEVICE.fullmatch(device) else '')
+
+    @app.post('/api/agent/forget')
+    def agent_forget(body: Forget) -> dict[str, bool]:
+        agents.forget(body.device, body.site)
+        return {'ok': True}
+
+    helper_dir = Path(os.environ.get('GHARSAATHI_HELPER_DIR', str(Path(__file__).resolve().parents[2] / 'extension')))
+
+    @app.get('/api/helper.zip')
+    def helper_zip() -> Response:
+        files = sorted(path for path in helper_dir.glob('*') if path.is_file() and path.suffix in ('.json', '.js', '.png'))
+        if not files:
+            raise HTTPException(404, 'The helper is not packaged with this server.')
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for path in files:
+                archive.write(path, f'gharsaathi-helper/{path.name}')
+        return Response(buffer.getvalue(), media_type='application/zip', headers={'Content-Disposition': 'attachment; filename="gharsaathi-helper.zip"'})
+
+    @app.on_event('shutdown')
+    async def close_browser() -> None:
+        await agents.close()
 
     @app.get('/api/sessions')
     def sessions() -> list[dict[str, Any]]:
