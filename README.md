@@ -4,7 +4,7 @@ GharSaathi is a multilingual voice agent for booking desks in Bengaluru and Delh
 
 For a home service, restaurant table or cab, the caller can watch Saathi operate a partner website in Chrome, take control for private details or payment, and hand the same tab back.
 
-[Open Voice Studio](https://gharsaathi-705406130795.asia-south1.run.app/#studio) · [Open the coordinator dashboard](https://gharsaathi-705406130795.asia-south1.run.app/#operations) · [Developer guide](docs/development.md)
+[Watch the 97-second demo on YouTube](https://youtu.be/NmWFfOvZ8ss) · [Open Voice Studio](https://gharsaathi-705406130795.asia-south1.run.app/#studio) · [Open the coordinator dashboard](https://gharsaathi-705406130795.asia-south1.run.app/#operations) · [Developer guide](docs/development.md)
 
 Built for **PS02 — Voice-Driven Agentic Workflow Automation** in the Build with Google Gemini hackathon. The prototype supports English, Hindi, Tamil, and code-switching in Hinglish and Tanglish. [Challenge brief](https://hack2skill.com/event/buildwithgemini/#problems)
 
