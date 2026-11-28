@@ -222,7 +222,8 @@ function App() {
       typedRun.current = run
       return
     }
-    callSaathi(task && site ? `${task} Use ${site.name.replace(' (demo)', '')}.` : task)
+    if (!task && site?.key === 'urbancompany') callSaathi('Use Urban Company for my home service.')
+    else callSaathi(task && site ? `${task} Use ${site.name.replace(' (demo)', '')}.` : task)
   }
   function webAnswer(kind: AskKind, value: string) {
     const decision = kind === 'confirm' || kind === 'check'

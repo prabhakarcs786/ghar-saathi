@@ -3,10 +3,11 @@ import { AlertTriangle, ArrowRight, Check, CheckCircle2, Globe, Info, KeyRound, 
 import { agentSites, forgetSignIn, publicUrl, type AgentAsk, type AgentSite, type AskKind, type Partner, type PartnerKind, type WebView } from './agent'
 import { regionOf, type Area, type Language } from './demo'
 import { apiBase } from './gemini'
-import { focusPartnerTab, helperStatus, minimumHelperVersion, onHelperReady } from './helper'
+import { focusPartnerTab, helperStatus, minimumHelperVersion, onHelperReady, urbanHelperStatus, urbanHelperVersion } from './helper'
 
-const brand: Record<string, string> = { dineout: '#0f766e', district: '#65409e', zomato: '#e23744', swiggy: '#fc8019', uber: '#111111', ola: '#9aa80a', redbus: '#d84e55', gharsaathi: '#10b981' }
-const kindName: Record<PartnerKind, string> = { table: 'table', cab: 'cab', bus: 'bus' }
+const brand: Record<string, string> = { urbancompany: '#292438', dineout: '#0f766e', district: '#65409e', zomato: '#e23744', swiggy: '#fc8019', uber: '#111111', ola: '#9aa80a', redbus: '#d84e55', gharsaathi: '#10b981' }
+const kindName: Record<PartnerKind, string> = { home: 'home service', table: 'table', cab: 'cab', bus: 'bus' }
+const websiteName: Record<PartnerKind, string> = { home: 'home service', table: 'restaurant', cab: 'cab', bus: 'bus' }
 const delhi = (area: Area) => regionOf(area) === 'Delhi NCR'
 const spokenTable: Record<Language, (place: string) => string> = {
   English: place => `Book a table at ${place} for 4 people tomorrow at 8 PM.`,
@@ -16,6 +17,7 @@ const spokenTable: Record<Language, (place: string) => string> = {
   Tanglish: place => `${place} la naalai night 8 manikku 4 perukku table book pannunga.`,
 }
 function example(kind: PartnerKind, language: Language, area: Area): string {
+  if (kind === 'home') return `Show me plumbing options for a leaking tap in ${area} on Urban Company.`
   if (kind === 'cab') return delhi(area) ? 'Book a cab from Connaught Place to Saket now.' : 'Book a cab from Indiranagar to Koramangala now.'
   if (kind === 'bus') return delhi(area) ? 'Book one bus seat from Delhi to Jaipur tomorrow night.' : 'Book one bus seat from Bengaluru to Chennai tomorrow night.'
   return spokenTable[language](delhi(area) ? 'Chandni Dhaba' : 'Malgudi Mess')
@@ -26,7 +28,7 @@ const askTitle: Record<AskKind, string> = {
 
 interface Props {
   view: WebView; area: Area; language: Language; starting: boolean; inCall: boolean
-  request?: { kind: 'cab' | 'table' }
+  request?: { kind: PartnerKind }
   onStart: (task: string, site?: AgentSite) => void; onPick: (site: AgentSite) => void; onAnswer: (kind: AskKind, value: string) => void; onPause: () => void; onStop: () => void
 }
 
@@ -36,15 +38,18 @@ export function SaathiBrowser({ view, area, language, request, starting, inCall,
   const [selected, setSelected] = useState('')
   const [task, setTask] = useState('')
   const [requestingControl, setRequestingControl] = useState(false)
-  const [picker, setPicker] = useState<'cab' | 'table' | 'all' | null>(null)
+  const [picker, setPicker] = useState<PartnerKind | 'all' | null>(null)
   const helper = useSyncExternalStore(onHelperReady, helperStatus)
+  const urbanHelper = useSyncExternalStore(onHelperReady, urbanHelperStatus)
   const shell = useRef<HTMLElement>(null)
   // Real partners refuse cloud browsers, so on the published site they run in the customer's Chrome through the helper.
-  const usable = (site: AgentSite) => site.real ? helper === 'ready' : site.available || site.key === 'gharsaathi'
+  const statusFor = (site: AgentSite) => site.key === 'urbancompany' ? urbanHelper : helper
+  const usable = (site: AgentSite) => site.real ? statusFor(site) === 'ready' : site.available || site.key === 'gharsaathi'
   const running = view.state === 'running'
   const byCall = view.via === 'call'
   const filter = picker === 'all' ? null : picker
   const tiles = view.choices?.partners ?? (filter ? sites.filter(item => item.real && item.kind === filter) : sites)
+  const urbanUpdate = urbanHelper === 'update' && tiles.some(site => site.key === 'urbancompany')
   const showTiles = !running && (!!view.choices || !!picker || !view.frame)
   const chosen = sites.find(item => item.key === selected)
   const sample = (chosen?.real && chosen.kind === 'table') || filter === 'table'
@@ -107,13 +112,13 @@ export function SaathiBrowser({ view, area, language, request, starting, inCall,
         <div className="sbrowser-viewport">
           {showTiles ? <div className="sbrowser-newtab">
             {offline ? <p className="sbrowser-offline"><AlertTriangle size={14} />Saathi’s browser needs the GharSaathi backend. Start it, or use the published site.</p> : <>
-              <h3>{view.choices ? `Which app should Saathi use for your ${kindName[view.choices.kind]}?` : filter === 'cab' ? 'Choose a cab website' : filter === 'table' ? 'Choose a restaurant website' : 'Partners Saathi can book on'}</h3>
+              <h3>{view.choices ? `Which app should Saathi use for your ${kindName[view.choices.kind]}?` : filter ? `Choose a ${websiteName[filter]} website` : 'Partners Saathi can book on'}</h3>
               {filter && <button className="sbrowser-all" onClick={() => { setPicker('all'); setSelected('') }}>Show all partners</button>}
               {view.choices && <p className="sbrowser-hint">{inCall ? 'Say its name on the call, or tap it.' : 'Tap one, or say its name.'}</p>}
               <div className="sbrowser-tiles" role="list" aria-label="Partner websites">
                 {tiles.map(site => {
                   const ok = usable(site)
-                  const tag = !ok ? (helper === 'update' ? 'Update helper' : 'Needs the helper') : site.key === 'gharsaathi' ? 'Demo partners' : !site.real ? 'Demo site' : 'In your Chrome'
+                  const tag = !ok ? (statusFor(site) === 'update' ? 'Update helper' : 'Needs the helper') : site.key === 'gharsaathi' ? 'Demo partners' : !site.real ? 'Demo site' : 'In your Chrome'
                   return <div role="listitem" key={site.key}>
                     <button className={'sbrowser-tile' + (selected === site.key && !view.choices ? ' selected' : '') + (ok ? '' : ' off')} onClick={() => pick(site)} disabled={!ok} aria-pressed={view.choices ? undefined : selected === site.key}
                       title={ok ? (site.host || site.name) : `A current GharSaathi helper is needed to use ${site.name} in this window.`}>
@@ -125,9 +130,9 @@ export function SaathiBrowser({ view, area, language, request, starting, inCall,
                   </div>
                 })}
               </div>
-              {helper === 'update' && <div className="sbrowser-install">
+              {(helper === 'update' || urbanUpdate) && <div className="sbrowser-install">
                 <strong><PlugZap size={15} />Update the GharSaathi helper</strong>
-                <p>Install version {minimumHelperVersion} or newer so Saathi’s clicks line up with the partner page in split view.</p>
+                <p>{urbanUpdate ? `Install version ${urbanHelperVersion} or newer to use Urban Company.` : `Install version ${minimumHelperVersion} or newer to use this partner in Chrome.`}</p>
                 <ol>
                   <li><a href={`${apiBase}/api/helper.zip`} download>Download the helper</a> again and unzip it over the old folder.</li>
                   <li>Open <code>chrome://extensions</code> and press the reload button on GharSaathi helper, then reload this page.</li>

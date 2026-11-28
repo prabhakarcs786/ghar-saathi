@@ -2,7 +2,7 @@
 
 GharSaathi is a multilingual voice agent for booking desks in Bengaluru and Delhi NCR. A caller can describe a repair, change the time mid-sentence, and approve a visit. Saathi finds a provider, reads back the corrected details, and records the booking. A coordinator can trace each decision or step in when a quote needs approval.
 
-For a restaurant table or cab, the caller can watch Saathi operate a partner website in Chrome, take control for sign-in or payment, and hand the same tab back.
+For a home service, restaurant table or cab, the caller can watch Saathi operate a partner website in Chrome, take control for private details or payment, and hand the same tab back.
 
 [Open Voice Studio](https://gharsaathi-705406130795.asia-south1.run.app/#studio) · [Open the coordinator dashboard](https://gharsaathi-705406130795.asia-south1.run.app/#operations) · [Developer guide](docs/development.md)
 
@@ -36,6 +36,8 @@ Use fictional details in the public demo because the Operations dashboard shares
 
 **Take control** lets you make a change on the partner site. Saathi also hands the tab to you for sign-in or payment, pauses page capture and automation, and mutes the microphone during a live call. When you’re done, return to **Studio** and press **Resume Saathi**. The agent reads the updated partner page and looks for a booking reference before reporting success. Payment handoff and receipt verification were tested with a controlled checkout.
 
+**Try a real home service.** Install helper **1.4.0** or newer, select **Gurugram** in Studio, and choose **Book a home service → Urban Company**. Try “Show me tap repair options in Gurugram. Ask me which one to inspect. Stop before adding anything to the cart.” On a voice call, name Urban Company or UrbanClap in the request. The partner lists plumbing, electrical work and cleaning. Prices and appointment availability depend on the service and location. Enter your exact address privately on the partner tab when needed. [Urban Company’s Delhi NCR catalogue](https://www.urbancompany.com/delhi-ncr)
+
 ## How a spoken request becomes an action
 
 | Component | What it does |
@@ -45,7 +47,7 @@ Use fictional details in the public demo because the Operations dashboard shares
 | [Partner browser agent](backend/app/browser_agent.py) | Gemini Computer Use on Vertex AI inspects the partner page and chooses the next action. The [Chrome helper](extension/) carries it out on the selected site. Saathi can ask which branch to open or hand over a private step. |
 | [Operations](src/Operations.tsx) | Coordinators see the approval queue, booking changes and tool history. For example, a home-service estimate above ₹3,000 goes to a coordinator before the caller can confirm. |
 
-The booking desk uses demo providers, fares and time slots. **Operations → Customer notifications** shows simulated WhatsApp messages. The browser agent connects to District, Zomato, Swiggy Dineout, Uber, Ola and redBus. Availability and sign-in requirements depend on each site. Train and flight presets use demo inventory.
+The booking desk uses demo providers, fares and time slots. **Operations → Customer notifications** shows simulated WhatsApp messages. The browser agent connects to Urban Company, District, Zomato, Swiggy Dineout, Uber, Ola and redBus. Availability and sign-in requirements depend on each site. Train and flight presets use demo inventory.
 
 ## What the prototype measures
 

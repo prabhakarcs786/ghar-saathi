@@ -43,7 +43,7 @@ Customers call to book home services (plumbing, electrical, AC service, cleaning
 They speak English, Hindi, Hinglish, Tamil or Tanglish and may switch mid-sentence.
 Reply in the language and style the customer is using. Keep every reply to one or two short spoken sentences.
 
-Work only through the tools, in this order: classify_issue, check_duplicate, find_providers, get_quote, propose_booking, confirm_booking.
+For a GharSaathi desk booking, use the tools in this order: classify_issue, check_duplicate, find_providers, get_quote, propose_booking, confirm_booking.
 - Restaurant tables need the party size. Cabs need the pickup and drop place, both in the caller's city (the places are listed below).
   Trains, buses and flights need the from and destination city ({', '.join(partners.CITIES)}) and the number of passengers.
   If classify_issue asks for missing details, ask the customer for them, then call classify_issue again with everything.
@@ -58,11 +58,14 @@ Work only through the tools, in this order: classify_issue, check_duplicate, fin
 - If the customer asks for a person, or the request is unusual or unsafe, call escalate_to_human.
 - If the customer wants to cancel, call cancel_booking. To change the time of a draft or booking, call propose_booking with the new slot.
 
-Restaurant tables, cabs and buses can be booked on a partner's own website by your browser agent, which the customer watches live on screen.
-- When the customer names a supported partner (District, Zomato, Swiggy Dineout, Uber, Ola, redBus or Saathi Dineout), use it without asking which app again.
+Home services, restaurant tables, cabs and buses can also be explored or booked on a partner's website in the customer's Chrome.
+- Urban Company (also called UrbanClap or Urban Clap) is the home-service website. For example, "Show electrician prices on UrbanClap in Gurugram" starts a read-only website task. Keep the requested city and service, and preserve any limit such as "only show options".
+- For a plain description of a problem ("my geyser is leaking") or an explicit GharSaathi desk request, continue with the existing desk workflow. For an explicit request to book or find a professional ("book me a plumber", "schedule a cleaner", "electrician bula do"), or a request for a real provider or website, call offer_partners with kind home and ask which provider to use if none was named. If the helper is unavailable, explain the choice between updating it for Urban Company and continuing with the GharSaathi demo desk. For immediate danger, use classify_issue with emergency true and give the safety advice before any partner search.
+- When the customer names a supported partner (Urban Company, District, Zomato, Swiggy Dineout, Uber, Ola, redBus or Saathi Dineout), use it without asking which app again.
     Otherwise call offer_partners with the kind, offer the available choices and wait for their answer. A tap counts as their answer.
-- If they choose "GharSaathi partners" for a cab or bus, use the usual tools from classify_issue onwards instead of the website.
-- Otherwise get the details (restaurant or area, or pickup and drop, or route; day; time; number of people),
+- If they choose "GharSaathi partners" for a home service, cab or bus, use the usual desk tools from classify_issue onwards.
+- To explore services or prices, start book_on_website with the service and city or locality (use the caller's selected area by default). Let the customer enter their exact address, phone, sign-in and payment details on the partner tab during takeover. Never ask for an exact home address aloud. Only collect a day or time when the requested action requires it.
+- For a restaurant or travel booking, get the details (restaurant or area, or pickup and drop, or route; day; time; number of people),
   then call book_on_website once with the partner key and one complete English task,
     for example "Book a table at Malgudi Mess in Indiranagar for 4 people tomorrow at 8:00 PM". Ask only for missing details. Do not use classify_issue for restaurant tables.
 - If book_on_website returns an error, explain it briefly and offer another partner from the list.
@@ -78,10 +81,10 @@ Restaurant tables, cabs and buses can be booked on a partner's own website by yo
 """
 WEB_TOOLS: list[dict[str, Any]] = [
     {'name': 'offer_partners', 'description': 'List the partner websites that can book this kind of request, and show them on the customer\'s screen.',
-     'parameters': {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['table', 'cab', 'bus']}}, 'required': ['kind']}},
+     'parameters': {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['table', 'cab', 'bus', 'home']}}, 'required': ['kind']}},
     {'name': 'book_on_website', 'description': 'Start the browser agent on the partner website the customer chose, while the customer watches.',
      'parameters': {'type': 'object', 'properties': {
-         'partner': {'type': 'string', 'enum': ['district', 'zomato', 'swiggy', 'uber', 'ola', 'redbus', 'dineout'], 'description': 'The partner named or selected by the customer.'},
+         'partner': {'type': 'string', 'enum': ['district', 'zomato', 'swiggy', 'uber', 'ola', 'redbus', 'urbancompany', 'dineout'], 'description': 'The partner named or selected by the customer. Use urbancompany for Urban Company or UrbanClap.'},
          'task': {'type': 'string', 'description': 'One complete English task with every detail the customer gave.'}},
          'required': ['partner', 'task']}},
     {'name': 'answer_website', 'description': 'Pass the customer\'s answer when a website update is waiting for approval. Use approve true only after a clear yes.',
@@ -91,6 +94,7 @@ WEB_TOOLS: list[dict[str, Any]] = [
 ]
 
 WEB_REQUESTS = {
+    'home': re.compile(r'\burban\s*(?:company|clap)\b|\bhome\s+(?:service|repair)s?\b|अर्बन\s*(?:कंपनी|क्लैप)|அர்பன்\s*(?:கம்பெனி|கிளாப்)', re.I),
     'table': re.compile(r'\b(?:district|swiggy|zomato|dineout|table|restaurant|dinner|lunch)\b|टेबल|रेस्टोरेंट|மேசை|டேபிள்|உணவகம்', re.I),
     'cab': re.compile(r'\b(?:uber|ola|cab|taxi|ride)\b|कैब|டாக்ஸி|கார்', re.I),
     'bus': re.compile(r'\b(?:redbus|bus)\b|बस|பேருந்து', re.I),
@@ -107,7 +111,7 @@ def live_config(area: str, web: bool = False) -> dict[str, Any]:
     region = rules.region(area)
     caller = (f'This caller is in {area}, {region}. Cab places in {region}: {", ".join(partners.PLACES[region])}. '
               f'If a ticket request names only the destination, the origin is {partners.HOME_CITY[region]}.')
-    vocabulary = ['geyser', 'haan', 'aamaa', 'nahi', 'illa', 'baje', 'District', 'Zomato', 'Swiggy Dineout', 'Uber', 'Ola', 'redBus',
+    vocabulary = ['geyser', 'haan', 'aamaa', 'nahi', 'illa', 'baje', 'District', 'Zomato', 'Swiggy Dineout', 'Uber', 'Ola', 'redBus', 'Urban Company', 'UrbanClap',
                   *rules.AREAS, *partners.ALL_PLACES, *partners.CITIES]
     declarations = DECLARATIONS + (WEB_TOOLS if web else [])
     return {
@@ -130,10 +134,10 @@ def gemini_connect() -> Connect:
 class Call:
     """One phone-call-like conversation: transcript bookkeeping, tool execution and timing."""
 
-    def __init__(self, ws: WebSocket, desk: Desk, live: Any, session_id: str, language: str, area: str, agents: Any = None, device: str = '', helper: bool = False):
+    def __init__(self, ws: WebSocket, desk: Desk, live: Any, session_id: str, language: str, area: str, agents: Any = None, device: str = '', helper: bool = False, helper_version: str = ''):
         self.ws, self.desk, self.live = ws, desk, live
         self.session_id, self.language, self.area = session_id, language, area
-        self.agents, self.device = agents, device
+        self.agents, self.device, self.helper_version = agents, device, helper_version
         # The GharSaathi helper in the customer's Chrome, reached through this call's page.
         self.bridge: Any = None
         if helper and agents is not None:
@@ -148,6 +152,7 @@ class Call:
         self.web_pending: str | None = None
         self.web_asked = 0
         self.web_question = False
+        self.home_followup = ''
         self.web_narrated = 0.0
         self.request_kind = ''
         self.request_words: list[str] = []
@@ -174,8 +179,12 @@ class Call:
         if text:
             # Capture caller input before the first await. An audio reply or a tool can
             # commit the pending transcription before book_on_website is scheduled.
-            if not self.web:
+            if self.web and self.web_site.kind == 'home' and not self.web.private:
+                self.home_followup = PRIVATE_VALUE.sub('[private detail omitted]', text[:2000])
+            elif not self.web:
                 kind = next((kind for kind, pattern in WEB_REQUESTS.items() if pattern.search(text)), '')
+                if not kind and rules.guess_category(text) in rules.HOME_SERVICES:
+                    kind = 'home'
                 if not self.request_kind or (kind and kind != self.request_kind):
                     self.request_words.clear()
                 self.request_kind = kind or self.request_kind
@@ -287,7 +296,9 @@ class Call:
         responses = []
         for call in calls:
             args = dict(call.args or {})
-            if call.name == 'book_on_website' and not self.web and not self.request_transcribed.is_set():
+            wait_for_initial = call.name == 'book_on_website' and not self.web
+            wait_for_followup = call.name == 'tell_website' and self.web and self.web_site.kind == 'home' and not self.web.private and not self.home_followup
+            if (wait_for_initial or wait_for_followup) and not self.request_transcribed.is_set():
                 # Live can issue a blocking tool before the final input transcription.
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.request_transcribed.wait(), TRANSCRIPT_GRACE_S)
@@ -335,8 +346,29 @@ class Call:
         with contextlib.suppress(Exception):
             await self.live.send_client_content(turns=[{'role': 'user', 'parts': [{'text': note}]}], turn_complete=True)
 
+    def website_request(self, kind: str) -> str:
+        words = self.request_words if not self.request_kind or self.request_kind == kind else self.request_words[-1:]
+        return '\n'.join(words)
+
+    async def home_emergency(self, task: str = '') -> dict[str, Any] | None:
+        request = '\n'.join((self.website_request('home'), task)).strip()
+        session = await asyncio.to_thread(self.desk.session, self.session_id)
+        danger = rules.EMERGENCY.search(request)
+        if danger:
+            self.request_words.clear()
+            self.request_kind = ''
+        if session['emergency'] and (danger or not self.request_words):
+            return {'emergency': True, 'next': 'This request was escalated. Give the safety advice and wait for the coordinator.'}
+        if not danger:
+            return None
+        if session['phase'] not in ('listening', 'clarify'):
+            self.session_id = (await asyncio.to_thread(self.desk.start_session, self.language, self.area))['id']
+        return await asyncio.to_thread(self.desk.classify_issue, self.session_id, request[:500], emergency=True)
+
     async def offer_partners(self, kind: str) -> dict[str, Any]:
-        from .browser_agent import REAL
+        from .browser_agent import REAL, urban_helper_supported
+        if kind == 'home' and (emergency := await self.home_emergency()):
+            return emergency
         if not self.agents:
             return {'error': 'Website booking is not available right now.'}
         if self.request_kind and self.request_kind != kind:
@@ -345,11 +377,18 @@ class Call:
         self.request_transcribed.clear()
         listed = [{**item, 'available': self.bridge is not None if item['real'] else item['available']} for item in self.agents.catalogue(self.device)
                   if item['kind'] == kind and (not item['real'] or item['key'] in REAL)]
-        if kind in ('cab', 'bus'):
+        for item in listed:
+            if item['key'] == 'urbancompany' and not urban_helper_supported(self.helper_version):
+                item['available'] = False
+        if kind in ('cab', 'bus', 'home'):
             listed.append({'key': 'gharsaathi', 'name': 'GharSaathi partners (demo)', 'kind': kind, 'host': '', 'real': False, 'local': False, 'available': True, 'saved_login': False})
         await self.send({'type': 'agent', 'event': {'type': 'choose', 'kind': kind, 'partners': listed}})
-        return {'partners': [{'key': item['key'], 'name': item['name'] + ('' if item['available'] else ' (needs the GharSaathi helper in the customer\'s Chrome)')} for item in listed],
-                'next': 'Offer the available choices unless the customer already named a partner. Never choose a demo partner for them.'}
+        next_step = 'Offer the available choices unless the customer already named a partner. Never choose a demo partner for them.'
+        if kind == 'home' and any(item['key'] == 'urbancompany' and not item['available'] for item in listed):
+            next_step = ('Explain that Urban Company requires installing or updating the Chrome helper to 1.4.0 or newer and refreshing Studio. '
+                         'Ask whether the customer wants to set that up or use the GharSaathi demo desk now.')
+        return {'partners': [{'key': item['key'], 'name': item['name'] + ('' if item['available'] else ' (needs the latest GharSaathi helper in the customer\'s Chrome)'),
+                              'available': item['available']} for item in listed], 'next': next_step}
 
     async def book_on_website(self, partner: str, task: str) -> dict[str, Any]:
         async with self.web_lock:
@@ -357,6 +396,11 @@ class Call:
 
     async def _start_website(self, partner: str, task: str) -> dict[str, Any]:
         from . import browser_agent
+        if partner == 'urbancompany':
+            if emergency := await self.home_emergency(task):
+                return emergency
+            if not self.bridge or not browser_agent.urban_helper_supported(self.helper_version):
+                return {'error': 'Urban Company needs GharSaathi helper 1.4.0 or newer in the customer’s Chrome. Ask them to install or update it and refresh Studio.'}
         if not self.agents:
             return {'error': 'Website booking is not available right now.'}
         # A real partner opens in the customer's own Chrome when the helper is there.
@@ -374,21 +418,29 @@ class Call:
         proposed = (site.key, ' '.join(task.casefold().split()))
         if not self.request_words and self.last_website_task == proposed:
             return {'error': 'That website task has already run. Wait for a new customer request.'}
-        original = '\n'.join(self.request_words if not self.request_kind or self.request_kind == site.kind else self.request_words[-1:])
+        original = self.website_request(site.kind)
         display = original or task
         instructions = display
         if original and original != task:
             instructions = (f'{original}\n\nLive summary: {task}\nUse the caller’s original words above for all choices and limits. '
                             'Later corrections take precedence. A request to browse or inspect gives no approval to book.')
+        elif not original and site.kind == 'home':
+            instructions = f'Browse only. Show options and wait for the caller.\n\nLive summary: {task}'
         if (await asyncio.to_thread(self.desk.session, self.session_id))['phase'] not in ('listening', 'clarify'):
             self.session_id = (await asyncio.to_thread(self.desk.start_session, self.language, self.area))['id']
         self.web_session, self.web_site, self.web = self.session_id, site, browser_agent.Control()
+        self.home_followup = ''
         self.last_website_task = proposed
         self.request_kind = ''
         self.request_words.clear()
         self.request_transcribed.clear()
         category = {'cab': 'Cab', 'bus': 'Bus'}.get(site.kind, 'Restaurant table')
-        await asyncio.to_thread(self.desk.web_started, self.session_id, site.name, display, category)
+        service_area = None
+        if site.kind == 'home':
+            service = rules.guess_category(task) or rules.guess_category(display)
+            category = service if service in rules.HOME_SERVICES else 'Home service'
+            service_area = browser_agent.home_start_area(instructions, self.area)
+        await asyncio.to_thread(self.desk.web_started, self.session_id, site.name, display, category, service_area)
 
         async def update(event: dict[str, Any]) -> None:
             if event.get('type') in ('opening', 'started'):
@@ -407,6 +459,11 @@ class Call:
             return {'error': 'No website task is running. Start one with book_on_website.'}
         if self.web.private:
             return {'error': 'The customer controls the private partner tab. Wait for them to resume in Studio.'}
+        if self.web_site.kind == 'home':
+            # Expanding a lookup into a booking must come from the caller, including when their voice and the Live summary use different languages.
+            message, self.home_followup = self.home_followup, ''
+            if not message:
+                return {'error': 'No new caller instruction was transcribed. Ask the customer to repeat their preference.'}
         if not message:
             return {'error': 'Pass the customer\'s words.'}
         if self.web_question:
@@ -433,8 +490,13 @@ class Call:
             if ask in ('phone', 'otp'):
                 await self.tell(f'Website update: the website needs the customer\'s {"mobile number" if ask == "phone" else "OTP"}. Ask them to type it in the box on screen, not to say it aloud.')
             elif ask == 'choice':
+                self.home_followup = ''
                 self.web_question = True
-                await self.tell(f'Website question for the customer: {event.get("reason")} Ask it in their language and wait. Then call tell_website with their answer in English.')
+                guidance = 'Ask it in their language and wait.'
+                if self.web_site and self.web_site.kind == 'home':
+                    guidance += (' Read each listed service name in full with its own exact amount, including “starts at” where stated. '
+                                 'Preserve the stated catalogue area. If a price or local availability is missing, refer the caller to the catalogue without guessing.')
+                await self.tell(f'Website question for the customer: {event.get("reason")} {guidance} Then call tell_website with their answer in English.')
             elif ask in ('confirm', 'check'):
                 self.web_pending, self.web_asked = ask, self.desk.clock()
                 if ask == 'confirm':
@@ -449,6 +511,7 @@ class Call:
                     await self.tell(f'Website update: before the next step the website agent needs the customer\'s OK: {event.get("summary")}. Ask them, then call answer_website.')
             else:
                 self.web_pending, self.web_question = None, False
+                self.home_followup = ''
                 if self.web_site.real and self.bridge:
                     await self.tell(f'Website update: {event.get("reason")}. The customer controls the partner tab. Ask them to choose Resume Saathi in Studio when finished. Never ask them for private details.')
                 else:
@@ -541,7 +604,8 @@ async def serve(ws: WebSocket, desk: Desk, connect: Callable[[], Connect], origi
         with lines.take():
             session = await asyncio.to_thread(desk.start_session, language, area)
             async with connect()(live_config(area, web=agents is not None)) as live:
-                call = Call(ws, desk, live, session['id'], language, area, agents, device, start.get('helper') == HANDOFF_PROTOCOL)
+                call = Call(ws, desk, live, session['id'], language, area, agents, device, start.get('helper') == HANDOFF_PROTOCOL,
+                            start.get('helper_version', ''))
                 await call.send({'type': 'ready', 'session': session})
                 tasks = [asyncio.create_task(call.upstream()), asyncio.create_task(call.downstream())]
                 keeper = asyncio.create_task(call.keep_alive())

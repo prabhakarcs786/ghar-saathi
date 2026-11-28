@@ -169,7 +169,8 @@ class Site:
         return any(parts.netloc.lower() == h or host == h or host.endswith('.' + h) for h in self.hosts) and parts.path.startswith(self.path)
 
     def start_for(self, area: str) -> str:
-        return self.start.format(city='ncr' if area in rules.AREAS and rules.region(area) == 'Delhi NCR' else 'bangalore')
+        ncr = area == 'Delhi NCR' or (area in rules.AREAS and rules.region(area) == 'Delhi NCR')
+        return self.start.format(city='ncr' if ncr else 'bangalore', region='delhi-ncr' if ncr else 'bangalore')
 
     @property
     def host(self) -> str:
@@ -185,8 +186,17 @@ REAL = {site.key: site for site in (
     Site('uber', 'Uber', 'https://m.uber.com/', ('uber.com',), local=True, kind='cab', real=True, final=REAL_FINAL),
     Site('ola', 'Ola', 'https://book.olacabs.com/', ('olacabs.com',), local=True, kind='cab', real=True, final=REAL_FINAL),
     Site('redbus', 'redBus', 'https://www.redbus.in/', ('redbus.in',), local=True, kind='bus', real=True, final=REAL_FINAL),
+    Site('urbancompany', 'Urban Company', 'https://www.urbancompany.com/{region}', ('urbancompany.com',), local=True, kind='home', real=True,
+         final=REAL_FINAL + r'|^(?:book|schedule)$|\b(?:book|schedule|submit) (?:(?:a|an|the|this|your) )?(?:service|visit|appointment|professional|booking)\b'),
 )}
 CENTRES = {'Bengaluru': (12.9716, 77.5946), 'Delhi NCR': (28.6139, 77.2090)}
+
+
+def urban_helper_supported(version: Any) -> bool:
+    if not isinstance(version, str) or not re.fullmatch(r'\d{1,5}(?:\.\d{1,5}){0,3}', version):
+        return False
+    parts = tuple(int(part) for part in version.split('.'))
+    return parts + (0,) * (4 - len(parts)) >= (1, 4, 0, 0)
 
 
 def sites_from_env(port: str) -> dict[str, Site]:
@@ -361,8 +371,100 @@ RESTAURANT_SEARCH = """For restaurant name searches, check the partner's active 
 Use the city or locality the caller requested first, including Gurugram/Gurgaon within Delhi NCR. Preserve an explicit instruction to keep the current location. If the active search location is missing or different, use the site's manual city/area picker, enter the requested place, select its matching suggestion and verify the displayed selection before searching for the venue. Use a named locality ahead of the wider region. If the desired place is unclear, ask the caller.
 Device location is optional. Prefer manual city selection. If the caller wants GPS or the site requires device permission, use ask_user with kind takeover so they choose in Chrome.
 Search the full venue name and check both the name and the branch/area on the results. Similar spellings and suggestions from a different city are not a match. If results are empty, verify the selected location, query and loading state before reporting it. Use ask_user with kind choice to show the actual matching branch(es) or to ask which spelling, area or nearby alternative to try. Never describe a search as a booking."""
+HOME_SERVICES = """Use Urban Company's visible customer catalogue. Match the problem to the service, e.g. tap repair, an electrical consultation, or bathroom cleaning. Open a category or service card to see its options. For a browsing request, show matching options and their displayed prices or 'starts at' estimates with ask_user(kind=choice), then wait. Do not add anything to the cart for a browsing request.
+The opening catalogue covers the service city or its region. Browse the visible categories and offers there. Never change the delivery location, type a city into the address picker, or pick a suggested landmark. Gurugram University is not the city of Gurugram. If you need a location to continue, ask the customer to choose it in the partner tab with ask_user(kind=takeover). Until then describe public prices as catalogue estimates. The site's default street is not the customer's home. Never invent an address, an available slot or a price. Never ask for a street address, flat number or phone in chat or voice.
+For a booking, clarify the service and options using the page. Review the selected service, quantity, visit time and displayed charges with ready_to_confirm before the final action. A cart, address selection, consultation estimate or available slot does not confirm a visit."""
 LOOKUP = re.compile(r'\b(?:search|look up|look for|find|show|list|check|inspect|browse|explore)\b', re.I)
 TRANSACTION = re.compile(r'\b(?:book|reserve|confirm|pay|checkout|order)\b', re.I)
+HOME_ACTION = r'(?:\b(?:book(?:ing)?|schedule|hire|arrange|reserve|order)\b|बुक(?:िंग)?|முன்பதிவு|புக்)'
+HOME_BROWSE_ONLY = re.compile(r"\b(?:do not|don['’]t|never|without|stop before|before (?:I|we)|how (?:can I|to))\b[^.!?\n]{0,40}" + HOME_ACTION
+                              + r'|' + HOME_ACTION + r'\s*(?:(?:karna?|panna|karni)\s+)?(?:mat\b|nahi\w*\b|vend\w*\b|मत|नहीं|नही|வேண்டாம்|செய்யாத|பண்ணாத)'
+                              + r'|(?:முன்பதிவு|புக்)\s*(?:செய்ய|பண்ண)\s*வேண்டாம்|\b(?:browse only|just (?:browse|show)|prices? only|sirf (?:daam|price))\b|सिर्फ.{0,12}(?:दाम|कीमत)', re.I)
+HOME_BOOK = re.compile(r"(?:^|\b(?:please|to|and|then|now|can you|could you)\s+)(?:book|schedule|hire|arrange|reserve|order)\b"
+                       r"|\b(?:book\s+(?:karo|kijiye|kar do|karna|pannu\w*)|bula (?:do|dijiye))\b|बुक\s*कर|बुला\s*(?:दो|दीजिए)|(?:புக்|முன்பதிவு)\s*(?:செய்|செய்ய|பண்)", re.I)
+HOME_REGION = re.compile(r'(?P<ncr>Gurugram|Gurgaon|Delhi(?: NCR)?|Noida|Connaught Place|गुरुग्राम|गुड़गांव|दिल्ली|नोएडा|குருகிராம்|டெல்லி)'
+                         r'|Bengaluru|Bangalore|Indiranagar|Koramangala|HSR Layout|बेंगलुरु|बैंगलोर|பெங்களூரு|பெங்களூர்', re.I)
+GURUGRAM = re.compile(r'Gurugram|Gurgaon|गुरुग्राम|गुड़गांव|குருகிராம்', re.I)
+HOME_CATEGORIES = {
+    'electricians': re.compile(r'electric|\b(?:fan|socket|switch|wiring)\b|बिजली|इलेक्ट्रिशियन|மின்சார|எலக்ட்ரி', re.I),
+    'plumbers': re.compile(r'plumb|\b(?:tap|drain|faucet|pipe|nal)\b|नल|प्लंब|குழாய்|பிளம்ப', re.I),
+    'ac-service-repair': re.compile(r'\ba/?c\b|air condition|एसी|ஏसी|ஏசி', re.I),
+    'professional-home-cleaning': re.compile(r'clean|safai|सफाई|सफ़ाई|சுத்தம்', re.I),
+}
+CLEANING_ROOMS = {
+    'professional-bathroom-cleaning': re.compile(r'bathroom|washroom|toilet|बाथरूम|குளியலறை', re.I),
+    'professional-kitchen-cleaning': re.compile(r'kitchen|रसोई|கிச்சன்|சமையலறை', re.I),
+    'professional-sofa-cleaning': re.compile(r'sofa|couch|carpet|सोफ़ा|सोफा|சோபா', re.I),
+}
+HOME_CART_PATH = re.compile(r'(?:^|[/_-])(?:cart|basket|checkout)(?:$|[/_-])', re.I)
+HOME_CART_LABEL = re.compile(r'\b(?:cart|basket|checkout)\b|(?:^|\n)\s*(?:add(?:\s+item)?|[+＋])\s*(?:$|[\n+₹]|to\b)', re.I)
+UC_PRICE_MENTION = re.compile(r'₹|\b(?:inr|rs\.?|rupees?|prices?|costs?|priced|starts? at|starting at|hundred|thousand)\b|\d{2,}|रुप[यए]|ரூபா', re.I)
+UC_SERVICE_RATING = re.compile(r'[0-5](?:\.\d+)?\s*\([\d.,]+\s*[KML]?\s+reviews?\)', re.I)
+UC_SERVICE_PRICE = re.compile(r'(?:starts at\s+)?₹\s*\d[\d,]*(?:\.\d{1,2})?', re.I)
+HOME_LOCATION_BLOCK = 'Browse the public catalogue at its current city or regional scope. Only the customer can select a delivery location. If an exact location is needed, offer private takeover.'
+
+
+def home_start_area(task: str, area: str) -> str:
+    original = task.partition('\n\nLive summary:')[0]
+    # The latest named service area can correct the Studio default or an earlier turn.
+    places = list(HOME_REGION.finditer(original))
+    if places:
+        place = places[-1]
+        if GURUGRAM.fullmatch(place[0]):
+            return 'Gurugram'
+        if place[0] == 'नोएडा':
+            return 'Noida'
+        for locality in rules.AREAS:
+            if place[0].casefold() == locality.casefold():
+                return locality
+        return 'Delhi NCR' if place['ncr'] else 'Bengaluru'
+    return area
+
+
+def home_catalogues(site: Site, area: str) -> dict[str, str]:
+    # Published public city/category routes. Bathroom and kitchen use their verified regional pages.
+    region = site.start_for(area)
+    city_suffix = '-gurgaon' if area == 'Gurugram' else ''
+    urls = {category: f'{region}-{category}{city_suffix}' for category in HOME_CATEGORIES}
+    for category in CLEANING_ROOMS:
+        suffix = city_suffix if category == 'professional-sofa-cleaning' else ''
+        urls[category] = f'{region}-{category}{suffix}'
+    return urls
+
+
+def home_catalogue_for(task: str, catalogues: dict[str, str], fallback: str) -> str:
+    original = task.partition('\n\nLive summary:')[0]
+    categories = [category for category, pattern in HOME_CATEGORIES.items() if pattern.search(original)]
+    if len(categories) != 1:
+        return fallback
+    category = categories[0]
+    if category == 'professional-home-cleaning':
+        rooms = [key for key, pattern in CLEANING_ROOMS.items() if pattern.search(original)]
+        if len(rooms) > 1:
+            return fallback
+        if rooms:
+            category = rooms[0]
+    return catalogues[category]
+
+
+def catalogue_price_question(text: str, task: str, suggestion: str) -> str:
+    """Build options from UC service cards. A free-form model price never enters the result."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    options: dict[str, str] = {}
+    for name, rating, price in zip(lines, lines[1:], lines[2:]):
+        if len(name) <= 100 and UC_SERVICE_RATING.fullmatch(rating) and UC_SERVICE_PRICE.fullmatch(price):
+            options.setdefault(name, price)
+    if not options:
+        return 'Which service on the Urban Company page would you like to inspect? I could not verify a catalogue price for it.'
+
+    context = set(re.findall(r'\w+', (task + ' ' + suggestion).casefold()))
+    def relevance(name: str) -> tuple[bool, int, int]:
+        words = set(re.findall(r'\w+', name.casefold()))
+        return (name.casefold() in suggestion.casefold(), len(context & words), -len(words - context))
+    selected = sorted(options, key=relevance, reverse=True)[:2]
+    offers = [f'{name} ({options[name]})' for name in selected]
+    choice = ' or '.join(offers)
+    return f'Urban Company lists {choice}. Which would you like to inspect?' if len(offers) > 1 else f'Urban Company lists {choice}. Would you like to inspect it?'
 
 
 class Run:
@@ -371,9 +473,16 @@ class Run:
     def __init__(self, agents: Agents, emit: Emit, site: Site, task: str, page: Any, control: Control | None = None, area: str = ''):
         self.agents, self.emit, self.site, self.task, self.page = agents, emit, site, task, page
         self.system = SYSTEM.format(site=site.name)
-        if site.real and site.kind == 'table':
-            self.system += '\n' + RESTAURANT_SEARCH
-            if area in rules.AREAS:
+        if site.real and site.kind in ('table', 'home'):
+            self.system += '\n' + (HOME_SERVICES if site.kind == 'home' else RESTAURANT_SEARCH)
+            if site.kind == 'home':
+                catalogue_area = home_start_area(task, area)
+                base = REAL['urbancompany']
+                region = base.start_for(catalogue_area)
+                regional_catalogues = home_catalogues(base, 'Delhi NCR') if catalogue_area == 'Gurugram' else {}
+                self.home_public_paths = {urlsplit(url).path for url in [region, *regional_catalogues.values(), *home_catalogues(base, catalogue_area).values()]}
+                self.system += f' Public catalogue URL: {site.start_for(catalogue_area)}. A /delhi-ncr catalogue without the -gurgaon suffix covers the wider Delhi NCR region.'
+            elif area in rules.AREAS:
                 self.system += f' Studio area: {area}, {rules.region(area)}. Use it as the manual search location only if the caller gave no other place.'
         self.history: list[Any] = []
         self.control = control = control or Control()
@@ -391,10 +500,10 @@ class Run:
         original = task.partition('\n\nLive summary:')[0]
         # Keep "find a table and book it" on the usual confirmation path.
         requested = re.sub(r"\b(?:do not|don't|don’t|never|without)\s+(?:book(?:ing)?|reserv(?:e|ing)|pay(?:ing)?)\b", '', original, flags=re.I)
-        self.lookup = bool(site.real and site.kind == 'table' and LOOKUP.search(original) and not TRANSACTION.search(requested))
+        self.lookup = bool(site.real and (site.kind == 'home' or (site.kind == 'table' and LOOKUP.search(original) and not TRANSACTION.search(requested))))
         self.keep_location = False
         for words in original.splitlines():
-            self.location_instruction(words)
+            self.customer_instruction(words)
         self.handed_back = False
         self.opening_references: set[str] = set()
         if getattr(page, 'remote', False):
@@ -627,16 +736,22 @@ class Run:
                 text = await self.page.evaluate(TEXT)
                 self.check_control()
                 can_confirm = not self.site.real or self.handed_back or bool(self.final_controls)
-                if self.lookup and not can_confirm and not self.booking and not self.approved:
+                reference = self.reference(said, text) if can_confirm else None
+                browsing_home = self.site.kind == 'home' and not reference and not self.final_controls
+                if self.lookup and (not can_confirm or browsing_home) and not self.booking and not self.approved:
                     if self.customer_choices:
-                        await self.send({'type': 'done', 'summary': f'Finished the restaurant search on {self.site.name}.', 'url': self.page.url, 'browsed': True})
+                        subject = 'service' if self.site.kind == 'home' else 'restaurant'
+                        await self.send({'type': 'done', 'summary': f'Finished the {subject} search on {self.site.name}.', 'url': self.page.url, 'browsed': True})
                         return
-                    # Surface the search result on both voice and typed runs. Free text from
-                    # the browser model cannot establish a venue, location or booking.
+                    # Surface a verified search result on both voice and typed runs.
                     if search_rechecked:
-                        reason = f'I could not verify a matching restaurant on {self.site.name}. Which restaurant name or area would you like me to try?'
+                        reason = (f'I could not verify a matching service on {self.site.name}. Which service or locality would you like me to try?' if self.site.kind == 'home' else
+                                  f'I could not verify a matching restaurant on {self.site.name}. Which restaurant name or area would you like me to try?')
                         answer = await self.ask_user('choice', reason)
                         prompt = answer['result']
+                    elif self.site.kind == 'home':
+                        prompt = ('Inspect the service catalogue for the requested category and region. Show the matching services with their visible prices using ask_user with kind choice. '
+                                  'If availability depends on a precise address or time, say so. Never add to cart while browsing.')
                     else:
                         prompt = ('Recheck the active search city and the visible search results. Use the manual location picker if needed. '
                                   'Show the matching venue and branch to the customer using ask_user with kind choice. If there is no verified match, ask what to try next.')
@@ -644,12 +759,12 @@ class Run:
                     image = await self.snapshot()
                     content = await self.decision([types.Part(text=prompt), types.Part.from_bytes(data=image, mime_type='image/png')])
                     continue
-                await self.finish(said, self.reference(said, text) if can_confirm else None)
+                await self.finish(said, reference)
                 return
             outcomes = [(call, await self.act(call.name, dict(call.args or {}))) for call in calls]
             image = await self.snapshot()
             for instruction in self.instructions:
-                self.location_instruction(instruction)
+                self.customer_instruction(instruction)
             said, self.instructions[:] = '; '.join(self.instructions), []
             if said:
                 self.customer_choices.append(said)
@@ -705,6 +820,8 @@ class Run:
         if name == 'type':
             self.missed_input = None
             self.search_attempts.pop('click', None)
+        if self.site.kind == 'home' and self.lookup and UC_PRICE_MENTION.search(intent):
+            intent = 'Inspect the service catalogue'
         await self.send({'type': 'step', 'action': name, 'intent': intent or name, **point})
         return extra
 
@@ -713,6 +830,15 @@ class Run:
             self.keep_location = True
         elif ALLOW_LOCATION.search(words):
             self.keep_location = False
+
+    def customer_instruction(self, words: str) -> None:
+        self.location_instruction(words)
+        if self.site.kind != 'home':
+            return
+        if HOME_BROWSE_ONLY.search(words):
+            self.lookup, self.approved, self.booking = True, False, {}
+        elif HOME_BOOK.search(words.strip()):
+            self.lookup = False
 
     def changing_location(self, text: str) -> bool:
         if not self.keep_location or (self.site.kind == 'cab' and RIDE_ROUTE_FIELD.search(text)):
@@ -726,12 +852,22 @@ class Run:
         if not info:
             return None
         if self.site.real:
+            label = info.get('text', '').strip()
+            link_path = str(info.get('linkPath') or '').rstrip('/')
+            if self.site.kind == 'home' and self.lookup and (info.get('final') or info.get('payment') or info.get('cartControl') or HOME_CART_PATH.search(link_path) or HOME_CART_LABEL.search(label)):
+                raise Blocked('The customer asked to browse services. Show the visible service options and prices without adding to the cart or booking.')
             if info.get('payment') or (info.get('final') and re.search(r'\b(pay|payment|checkout|upi)\b', info['text'], re.I)):
                 raise HandoffRequested('Review the payment and complete it yourself in the partner tab.')
             if info.get('credential'):
                 raise HandoffRequested('Complete sign-in privately in the partner tab.')
-            label = info.get('text', '').strip()
-            if not escape and (self.changing_location(label) or (self.keep_location and self.site.kind == 'table' and (info.get('locationField') or label.lower() in ('city', 'location')))):
+            if self.site.kind == 'home' and not escape:
+                if info.get('locationField') or label.lower() in ('city', 'location', 'select location', 'change location') or LOCATION_CONTROL.search(label):
+                    if self.lookup:
+                        raise Blocked(HOME_LOCATION_BLOCK)
+                    raise HandoffRequested('Choose the delivery location privately in the Urban Company tab, then resume Saathi.')
+                if self.lookup and link_path.startswith(('/delhi-ncr', '/bangalore')) and link_path not in self.home_public_paths:
+                    raise Blocked(HOME_LOCATION_BLOCK)
+            if not escape and (self.changing_location(label) or (self.keep_location and self.site.kind in ('table', 'home') and (info.get('locationField') or label.lower() in ('city', 'location')))):
                 raise Blocked(LOCATION_BLOCK)
             if not escape and (info.get('deviceLocation') or DEVICE_LOCATION.match(label)):
                 raise HandoffRequested(GPS_HANDOFF)
@@ -832,6 +968,10 @@ class Run:
                 url = f'https://{url}'
             if not self.site.allows(url):
                 raise Blocked(f'Only {self.site.name} can be opened.')
+            if self.site.kind == 'home' and self.lookup:
+                target = urlsplit(url)
+                if target.path.rstrip('/') not in self.home_public_paths or target.query:
+                    raise Blocked(HOME_LOCATION_BLOCK)
             if self.keep_location and self.site.kind == 'table':
                 current = DIRECTORY_CITY.match(urlsplit(page.url).path)
                 destination = DIRECTORY_CITY.match(urlsplit(url).path)
@@ -867,11 +1007,18 @@ class Run:
 
     async def ask_user(self, kind: str, reason: str) -> dict[str, Any]:
         if kind == 'choice':
+            presented = ''
+            if self.site.kind == 'home' and self.lookup and UC_PRICE_MENTION.search(reason):
+                path = urlsplit(getattr(self.page, 'url', '')).path.rstrip('/')
+                text = await self.page.evaluate(TEXT) if path in self.home_public_paths else ''
+                self.check_control()
+                reason = catalogue_price_question(text, self.task.partition('\n\nLive summary:')[0], reason)
+                presented = f'Options shown to the customer: {reason}\n'
             await self.send({'type': 'ask', 'kind': 'choice', 'reason': reason})
             choice = await self.answer('choice')
-            self.customer_choices.append(choice)
-            self.location_instruction(choice)
-            return {'result': f'The customer says: {choice}'}
+            self.customer_choices.append(presented + choice)
+            self.customer_instruction(choice)
+            return {'result': f'{presented}The customer says: {choice}'}
         if self.site.real and getattr(self.page, 'remote', False):
             raise HandoffRequested(reason or 'Complete this private step in the partner tab.')
         if kind not in ('phone', 'otp'):
@@ -914,6 +1061,8 @@ class Run:
         await self.send({'type': 'status', 'text': 'Step approved by you'})
 
     async def ready(self, summary: str, booking: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.site.kind == 'home' and self.lookup:
+            return {'error': 'This is a service lookup. Show the visible options and prices with ask_user(kind=choice).'}
         self.booking = booking or {}
         await self.send({'type': 'ask', 'kind': 'confirm', 'summary': summary, 'booking': self.booking})
         if (await self.answer('confirm')).lower() not in ('yes', 'haan', 'approve'):
@@ -933,12 +1082,17 @@ async def execute(agents: Agents, site: Site, device: str, task: str, emit: Emit
             await emit(event)
     helper = bridge is not None and site.real
     try:
+        if site.kind == 'home' and rules.EMERGENCY.search(task):
+            raise Refused('For immediate danger, move to a safe place and contact local emergency services. A routine service visit cannot handle an emergency.')
         if site.real and not helper:
             raise Refused(f'{site.name} needs the GharSaathi helper in your Chrome. Install or update it, then refresh Studio.')
         with agents.lines.take():
             saved = not helper and agents.saved(device, site)
             await send({'type': 'opening', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper, 'task': task})
-            async with (bridge.page(site, area) if helper else agents.page(site, device, area)) as page:
+            opening_area = home_start_area(task, area) if site.kind == 'home' else area
+            if site.key == 'urbancompany':
+                site = replace(site, start=home_catalogue_for(task, home_catalogues(site, opening_area), site.start_for(opening_area)))
+            async with (bridge.page(site, opening_area) if helper else agents.page(site, device, opening_area)) as page:
                 run = Run(agents, emit, site, task, page, control, area)
                 await send({'type': 'started', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper,
                             'split': getattr(page, 'split', False), 'saved_login': saved and not site.local, 'task': task})
@@ -995,6 +1149,8 @@ async def serve_agent(ws: WebSocket, agents: Agents, origins: list[str]) -> None
         area = str(start.get('area', ''))
         if not task or not site or not DEVICE.fullmatch(device):
             raise Refused('Say what to book, on a supported website.')
+        if key == 'urbancompany' and bridge and not urban_helper_supported(start.get('helper_version')):
+            raise Refused('Urban Company needs GharSaathi helper 1.4.0 or newer. Update the helper and refresh Studio.')
         control = Control()
 
         async def listen() -> None:

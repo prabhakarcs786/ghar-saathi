@@ -219,11 +219,46 @@ test('Delhi NCR: picking a Delhi area switches presets, partners and the city sh
 })
 
 const catalogue = (saved = false) => [
+  { key: 'urbancompany', name: 'Urban Company', kind: 'home', host: 'www.urbancompany.com', real: true, local: true, available: false, saved_login: false },
   { key: 'dineout', name: 'Saathi Dineout (demo)', kind: 'table', host: '127.0.0.1', real: false, local: false, available: true, saved_login: saved },
   { key: 'zomato', name: 'Zomato', kind: 'table', host: 'zomato.com', real: true, local: true, available: false, saved_login: false },
   { key: 'uber', name: 'Uber', kind: 'cab', host: 'm.uber.com', real: true, local: true, available: false, saved_login: false },
 ]
 const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+
+test('Urban Company home-service requests require the updated helper and send the selected service to the browser', async ({ page }) => {
+  const task = 'Show me bathroom cleaning prices in Gurugram.'
+  const starts: object[] = []
+  await page.route('**/api/agent/sites**', route => route.fulfill({ json: catalogue() }))
+  await page.routeWebSocket('**/api/agent', ws => {
+    ws.onMessage(message => {
+      const data = JSON.parse(String(message))
+      if (data.type) return
+      starts.push(data)
+      ws.send(JSON.stringify({ type: 'opening', site: 'Urban Company', key: 'urbancompany', host: 'www.urbancompany.com', real: true, helper: true, task: data.task }))
+    })
+  })
+  await page.goto('/#studio')
+  const browser = page.getByRole('region', { name: /Saathi.s browser/ })
+  const announceHelper = (version: string) => page.evaluate(version => window.postMessage({
+    source: 'gharsaathi-tab-helper', type: 'ready', version, helperId: 'test-helper',
+  }, location.origin), version)
+  await announceHelper('1.3.2')
+  await expect(browser.getByRole('button', { name: /Uber/ })).toBeEnabled()
+  await page.getByRole('button', { name: 'Book a home service' }).click()
+  await expect(browser.getByRole('heading', { name: 'Choose a home service website' })).toBeVisible()
+  const urban = browser.getByRole('button', { name: /Urban Company/ })
+  await expect(urban).toBeDisabled()
+  await expect(browser).toContainText('Install version 1.4.0 or newer to use Urban Company')
+  await expect(browser.getByRole('button', { name: /Uber/ })).toHaveCount(0)
+  await announceHelper('1.4.0')
+  await urban.click()
+  await browser.getByLabel('Booking request').fill(task)
+  await browser.getByRole('button', { name: 'Start booking' }).click()
+  await expect.poll(() => starts).toHaveLength(1)
+  expect(starts[0]).toMatchObject({ task, site: 'urbancompany', helper_version: '1.4.0', helper: 'partner-handoff-v2' })
+  await expect(browser).toContainText('Opening www.urbancompany.com in your Chrome')
+})
 
 test('leaving Studio cancels a pending microphone request without sending its booking to a later call', async ({ page }) => {
   const said: string[] = []
@@ -388,7 +423,7 @@ test('saathi browser is voice-first: a task starts a Gemini Live call, the agent
   await page.evaluate(() => window.postMessage({ source: 'gharsaathi-tab-helper', type: 'ready', version: '1.3.0', helperId: 'outdated-helper' }, location.origin))
   await expect(browser.getByRole('button', { name: /Zomato/ })).toContainText('Update helper')
   await expect(browser.getByRole('button', { name: /Zomato/ })).toBeDisabled()
-  await expect(browser).toContainText('Install version 1.3.1 or newer')
+  await expect(browser).toContainText('Install version 1.4.0 or newer')
   await browser.locator('.sbrowser-tile', { hasText: 'Saathi Dineout' }).click()
   await expect(browser.getByRole('button', { name: 'Talk to Saathi' })).toBeVisible()
   await page.locator('#sbrowser-task').fill('Book a table at Malgudi Mess for 2 tonight at 8.')

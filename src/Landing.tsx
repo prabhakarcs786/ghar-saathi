@@ -190,7 +190,7 @@ function Bento() {
 
 function Verticals() {
   const groups: { icon: typeof Home; title: string; items: string[]; sample: [string, string]; rule: string }[] = [
-    { icon: Home, title: 'Home services', items: ['Plumbing', 'Electrical', 'AC service', 'Cleaning'], sample: ['Hinglish', samples.Hinglish[0]], rule: 'Estimate per job · over ₹3,000 goes to a coordinator' },
+    { icon: Home, title: 'Home services', items: ['Plumbing', 'Electrical', 'AC service', 'Cleaning'], sample: ['Hinglish', samples.Hinglish[0]], rule: 'Browse Urban Company in Chrome or request a quote from the demo desk.' },
     { icon: UtensilsCrossed, title: 'Dining', items: ['Restaurant table'], sample: ['Hinglish', samples.Hinglish[4]], rule: 'Party size and table time · groups over 8 need a manager' },
     { icon: Plane, title: 'Travel', items: ['Cab', 'Train', 'Bus', 'Flight'], sample: ['Tanglish', samples.Tanglish[6]], rule: 'Route, passengers and fare · tickets over ₹10,000 need approval' },
   ]
@@ -202,7 +202,7 @@ function Verticals() {
       <blockquote><em>{group.sample[0]}</em>“{group.sample[1]}”</blockquote>
       <p>{group.rule}</p>
     </article></Reveal>)}</div>
-    <Reveal className="vertical-note"><Plug size={15} /><span>Restaurant and travel partners are demo connectors. Each is one swappable class on the server, ready for a real reservation, cab or ticketing API without changing the agent.</span></Reveal>
+    <Reveal className="vertical-note"><Plug size={15} /><span>The Chrome helper opens real partner sites for home services, dining, cabs and buses. Train and flight requests use demo inventory.</span></Reveal>
   </section>
 }
 

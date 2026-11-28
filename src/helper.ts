@@ -2,9 +2,11 @@
 export interface HelperFrame { image: string; url: string }
 export const helperProtocol = 'partner-handoff-v2'
 export const minimumHelperVersion = '1.3.1'
+export const urbanHelperVersion = '1.4.0'
 interface Reply { ok: boolean; result?: Record<string, unknown>; error?: string }
 
 let helperId = ''
+let version = ''
 let legacy = false
 let counter = 0
 const listeners = new Set<() => void>()
@@ -29,7 +31,7 @@ window.addEventListener('message', event => {
   if (data.source !== 'gharsaathi-tab-helper' || typeof data.helperId !== 'string' || !data.helperId || (helperId && data.helperId !== helperId)) return
   switch (data.type) {
     case 'ready': {
-      const version = String(data.version ?? '')
+      version = String(data.version ?? '')
       if (/^\d+(?:\.\d+){0,3}$/.test(version) && version.localeCompare(minimumHelperVersion, 'en', { numeric: true }) >= 0) helperId = data.helperId
       else { helperId = ''; legacy = true }
       listeners.forEach(listener => listener())
@@ -45,7 +47,9 @@ window.postMessage({ source: 'gharsaathi-page', type: 'ping' }, window.location.
 post({ type: 'ping' })
 
 export const helperReady = () => !!helperId
+export const helperVersion = () => helperId ? version : ''
 export const helperStatus = () => helperId ? 'ready' : legacy ? 'update' : 'missing'
+export const urbanHelperStatus = () => helperId && version.localeCompare(urbanHelperVersion, 'en', { numeric: true }) < 0 ? 'update' : helperStatus()
 export function onHelperReady(listener: () => void): () => void { listeners.add(listener); return () => listeners.delete(listener) }
 export function onHelperFrame(handler: ((frame: HelperFrame) => void) | null) { frameHandler = handler }
 export function onHelperClosed(handler: typeof closedHandler) {

@@ -1,7 +1,7 @@
 import { apiBase, socketUrl } from './gemini'
-import { helperProtocol, helperReady, onHelperClosed, onHelperPrivate, relay, stopHelperTab } from './helper'
+import { helperProtocol, helperReady, helperVersion, onHelperClosed, onHelperPrivate, relay, stopHelperTab } from './helper'
 
-export type PartnerKind = 'table' | 'cab' | 'bus'
+export type PartnerKind = 'table' | 'cab' | 'bus' | 'home'
 export interface AgentSite { key: string; name: string; kind: PartnerKind; host: string; real: boolean; local: boolean; available: boolean; saved_login: boolean; profile?: boolean }
 export interface Partner { key: string; name: string; host: string; real: boolean }
 export type AskKind = 'phone' | 'otp' | 'choice' | 'confirm' | 'check' | 'takeover'
@@ -112,7 +112,7 @@ export function runAgent(task: string, site: string, area: string, onEvent: (eve
     finish({ type: 'done', summary, stopped: true })
     socket.close()
   }
-  socket.onopen = () => { if (!finished) send({ task, site, area, device: deviceId(), helper: helperReady() ? helperProtocol : false }) }
+  socket.onopen = () => { if (!finished) send({ task, site, area, device: deviceId(), helper: helperReady() ? helperProtocol : false, helper_version: helperVersion() }) }
   socket.onmessage = message => {
     const event = JSON.parse(String(message.data))
     if (event.type === 'browser') {

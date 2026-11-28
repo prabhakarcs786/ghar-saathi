@@ -44,7 +44,9 @@ For the Vertex path locally, run `gcloud auth application-default login` with an
 
 ### Connect a partner website
 
-Open `chrome://extensions` in desktop Chrome, enable **Developer mode**, choose **Load unpacked** and select the repository’s [extension folder](../extension/). Refresh Studio, select **Reserve a table** or **Find a cab**, choose the partner and enter a request. The helper runs actions in the same Chrome profile as Studio. **Take control** pauses capture for manual changes, and **Resume Saathi** returns the same partner tab to the agent.
+Open `chrome://extensions` in desktop Chrome, enable **Developer mode**, choose **Load unpacked** and select the repository’s [extension folder](../extension/). Refresh Studio, select **Book a home service**, **Reserve a table** or **Find a cab**, choose the partner and enter a request. The helper runs actions in the same Chrome profile as Studio. **Take control** pauses capture for manual changes, and **Resume Saathi** returns the same partner tab to the agent.
+
+Urban Company requires helper **1.4.0** or newer. To upgrade an unpacked copy, replace its files, click **Reload** on its card in `chrome://extensions`, then refresh Studio. For a read-only check, search for a leaking-tap repair in Gurugram and ask for the listed options. A precise service address, sign-in and payment are private steps on the partner tab.
 
 The helper recognizes the Studio origins listed in its [manifest](../extension/manifest.json), including `localhost` and `127.0.0.1` on ports 5173 and 8010. For a custom deployment, add your exact Studio origin to `content_scripts.matches` before packaging the extension. For a frontend hosted separately from the API, set `VITE_API_BASE` when building the frontend and add its origin to the API’s `GHARSAATHI_ORIGINS`.
 

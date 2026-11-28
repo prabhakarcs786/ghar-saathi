@@ -2,12 +2,13 @@ export const languages = ['English', 'Hindi', 'Hinglish', 'Tamil', 'Tanglish'] a
 export type Language = typeof languages[number]
 export type HomeService = 'Plumbing' | 'Electrical' | 'AC service' | 'Cleaning'
 export type Ticket = 'Train' | 'Bus' | 'Flight'
-export type Category = HomeService | 'Restaurant table' | 'Cab' | Ticket
+type DemoCategory = HomeService | 'Restaurant table' | 'Cab' | Ticket
+export type Category = DemoCategory | 'Home service'
 export type Phase = 'listening' | 'matching' | 'pricing' | 'drafting' | 'review' | 'approval' | 'escalated' | 'clarify' | 'unavailable' | 'confirmed' | 'cancelled' | 'rejected' | 'duplicate' | 'verify' | 'merged'
 export const homeServices: HomeService[] = ['Plumbing', 'Electrical', 'AC service', 'Cleaning']
 export const categories: Category[] = [...homeServices, 'Restaurant table', 'Cab', 'Train', 'Bus', 'Flight']
 export type Vertical = 'home' | 'dining' | 'travel'
-export const verticalOf = (category?: Category): Vertical => category === 'Restaurant table' ? 'dining' : category && !homeServices.includes(category as HomeService) ? 'travel' : 'home'
+export const verticalOf = (category?: Category): Vertical => category === 'Restaurant table' ? 'dining' : category === 'Cab' || isTicket(category) ? 'travel' : 'home'
 const isTicket = (category?: Category): category is Ticket => category === 'Train' || category === 'Bus' || category === 'Flight'
 export const areas = ['Indiranagar', 'Koramangala', 'HSR Layout', 'Connaught Place', 'Gurugram', 'Noida'] as const
 export type Area = typeof areas[number]
@@ -267,6 +268,7 @@ export function readback(session: Session) {
   return `${details}. ${question[session.language]}`
 }
 export function advance(session: Session, now = Date.now(), others: Session[] = []): Session {
+  if (session.category === 'Home service') return session // Generic partner sessions advance on the backend.
   const text = session.request.toLowerCase()
   if (session.phase === 'listening') {
     if (/gas leak|smell gas|gas smell|गैस लीक|கேஸ் கசிவு|sparks|sparking|flooding/.test(text)) {
@@ -338,13 +340,13 @@ function missingDetail(category: Category, details: Details, area: Area) {
   if (category !== 'Cab' && details.passengers! > 6) return 'Tickets are for 1 to 6 passengers. How many passengers?'
   return undefined
 }
-function providerFor(category: Category, area: Area, details: Details = {}) {
+function providerFor(category: DemoCategory, area: Area, details: Details = {}) {
   if (category === 'Restaurant table') return venues[area]
   if (category === 'Cab') return 'Saathi Cabs (demo)'
   if (isTicket(category)) return route(category, details.from!, details.to!) ? operators[category] : undefined
   return providers[regionOf(area)][category][0]
 }
-function priceFor(category: Category, details: Details, text: string, area: Area): [[number, number], string | undefined] {
+function priceFor(category: DemoCategory, details: Details, text: string, area: Area): [[number, number], string | undefined] {
   if (category === 'Restaurant table') return [[details.party! * 350, details.party! * 600], details.party! > 8 ? `Group of ${details.party} needs manager approval` : undefined]
   if (category === 'Cab') return [cabFare(details.from!, details.to!), undefined]
   if (isTicket(category)) {

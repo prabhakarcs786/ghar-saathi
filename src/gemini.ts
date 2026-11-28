@@ -1,6 +1,6 @@
 import { detectLanguage, findCorrection, type Area, type Caption, type Language, type Phase, type Session } from './demo'
 import { deviceId, type AgentEvent, type AskKind } from './agent'
-import { helperProtocol, helperReady, onHelperClosed, onHelperPrivate, relay, stopHelperTab } from './helper'
+import { helperProtocol, helperReady, helperVersion, onHelperClosed, onHelperPrivate, relay, stopHelperTab } from './helper'
 
 // Server-side session as returned by the GharSaathi backend.
 export interface BackendSession {
@@ -150,7 +150,7 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
     handlers.onSpeaking(true)
   }
 
-  socket.onopen = () => socket.send(JSON.stringify({ language, area, device: deviceId(), helper: helperReady() ? helperProtocol : false }))
+  socket.onopen = () => socket.send(JSON.stringify({ language, area, device: deviceId(), helper: helperReady() ? helperProtocol : false, helper_version: helperVersion() }))
   socket.onerror = () => { if (!ended) { handlers.onError(ready ? 'The connection to Saathi was lost.' : 'Could not reach the GharSaathi backend. Start it with uvicorn on port 8010, then try again.'); stop() } }
   socket.onclose = () => { if (!ended) stop() }
   socket.onmessage = message => {

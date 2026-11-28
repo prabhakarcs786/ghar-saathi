@@ -298,9 +298,10 @@ class Desk:
 
     # Bookings made on a partner website by the browser agent
 
-    def web_started(self, session_id: str, site: str, task: str, category: str = 'Restaurant table') -> None:
+    def web_started(self, session_id: str, site: str, task: str, category: str = 'Restaurant table', area: str | None = None) -> None:
         def action(db: sqlite3.Connection, session: sqlite3.Row):
-            self._update(db, session_id, phase='matching', category=category, issue=task[:500], provider=None, slot=None, details='{}', reason=None)
+            self._update(db, session_id, phase='matching', category=category, issue=task[:500], provider=None, slot=None, details='{}', reason=None,
+                         area=area if area in rules.AREAS else session['area'])
             return {}, f'{site} · {task[:160]}', 'done'
         self._run('book_on_website', session_id, action)
 

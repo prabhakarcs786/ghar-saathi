@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -119,12 +120,13 @@ def connector(fake: FakeLive):
     return connect
 
 
-def run_call(desk: Desk, fake: FakeLive, actions: Callable[[Any], None] | None = None, until: str = 'turn_complete', turns: int = 1) -> tuple[list[dict[str, Any]], list[bytes]]:
+def run_call(desk: Desk, fake: FakeLive, actions: Callable[[Any], None] | None = None, until: str = 'turn_complete', turns: int = 1,
+             start: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], list[bytes]]:
     events: list[dict[str, Any]] = []
     audio: list[bytes] = []
     client = TestClient(create_app(desk, coordinator_key='k', connect=connector(fake)))
     with client.websocket_connect('/api/live', headers=ORIGIN) as ws:
-        ws.send_json({'language': 'Hinglish', 'area': 'Indiranagar'})
+        ws.send_json({'language': 'Hinglish', 'area': 'Indiranagar', **(start or {})})
         seen = 0
         while seen < turns:
             message = ws.receive()
@@ -293,6 +295,117 @@ def test_the_live_config_offers_blocking_tools_and_indian_language_transcription
     assert 'Koramangala' in config['system_instruction']
     assert config['input_audio_transcription']['language_codes'] == ['en-IN', 'hi-IN', 'ta-IN']
     types.LiveConnectConfig(**config)
+
+
+@pytest.mark.parametrize('version, available', [(None, False), ('1.3.2', False), ('1.4.0', True)])
+def test_urbanclap_voice_choice_and_service_search_use_the_callers_helper(version, available, monkeypatch):
+    from app import browser_agent
+
+    monkeypatch.setattr(live_module, 'TRANSCRIPT_GRACE_S', 0.01)
+    desk = Desk(':memory:')
+    query = 'In Gurugram, show me electrician prices. Only look, do not book.'
+    summary = 'Show electrician prices in Gurugram.'
+    fake = FakeLive([heard(query), calls(('offer_partners', {'kind': 'home'})), WAIT,
+                     heard('Use UrbanClap.'), calls(('book_on_website', {'partner': 'urbancompany', 'task': summary})), WAIT, done()])
+    execute = AsyncMock()
+    monkeypatch.setattr(browser_agent, 'execute', execute)
+    hello = {'area': 'Gurugram', 'helper': browser_agent.HANDOFF_PROTOCOL}
+    if version is not None:
+        hello['helper_version'] = version
+    events, _ = run_call(desk, fake, start=hello)
+    chooser = next(event['event'] for event in events if event['type'] == 'agent' and event['event']['type'] == 'choose')
+    assert {item['key']: item['available'] for item in chooser['partners']} == {'urbancompany': available, 'gharsaathi': True}
+    result = fake.responses[-1].response
+    if available:
+        assert result['started'] and result['site'] == 'Urban Company'
+        execute.assert_awaited_once()
+        _, site, _, instructions, _, _, area, bridge = execute.await_args.args
+        assert site.key == 'urbancompany' and area == 'Gurugram' and bridge
+        assert query in instructions and 'Use UrbanClap.' in instructions
+        session = desk.session(events[0]['session']['id'])
+        assert session['category'] == 'Electrical' and not desk.bookings()
+    else:
+        assert '1.4.0' in result['error']
+        execute.assert_not_awaited()
+
+
+def test_a_named_urban_company_emergency_uses_the_desk_handoff_before_opening_a_website(monkeypatch):
+    from app import browser_agent
+
+    desk = Desk(':memory:')
+    monkeypatch.setattr(live_module, 'TRANSCRIPT_GRACE_S', 0.01)
+    fake = FakeLive([heard('Get an Urban Company electrician. My socket is sparking.'),
+                     calls(('offer_partners', {'kind': 'home'})), WAIT,
+                     calls(('book_on_website', {'partner': 'urbancompany', 'task': 'Find an electrician.'})), WAIT, done()])
+    events, _ = run_call(desk, fake, start={'helper': browser_agent.HANDOFF_PROTOCOL, 'helper_version': '1.4.0'})
+    assert all(item.response['emergency'] for item in fake.responses)
+    assert not any(item['type'] == 'agent' for item in events)
+    assert desk.session(events[0]['session']['id'])['phase'] == 'escalated' and not desk.bookings()
+
+
+def test_a_verified_urban_company_receipt_records_the_callers_corrected_service_area(monkeypatch):
+    from app import browser_agent
+
+    async def scenario():
+        desk = Desk(':memory:')
+        session = desk.start_session('English', 'Indiranagar')['id']
+        call = live_module.Call(AsyncMock(), desk, FakeLive([]), session, 'English', 'Indiranagar',
+                                agents=object(), helper=True, helper_version='1.4.0')
+        monkeypatch.setattr(browser_agent, 'execute', AsyncMock())
+        call.heard = 'Book an Urban Company plumber in Noida. Actually, make that Gurugram.'
+        await call.commit_customer()
+        assert (await call.book_on_website('urbancompany', 'Book a plumber in Indiranagar.'))['started']
+        await call.web_runner
+        assert desk.session(session)['area'] == 'Gurugram' and not desk.bookings()
+
+        page = SimpleNamespace(url='https://www.urbancompany.com/checkout/receipt')
+        run = browser_agent.Run(call.agents, call.on_web, call.web_site, 'Book a plumber in Gurugram.', page, call.web)
+        run.handed_back = True
+        reference = 'UC-123456'
+        assert run.reference(reference, 'Estimated charges: ₹199') is None
+        verified = run.reference('', f'Booking confirmed\nBooking ID: {reference}')
+        assert verified == reference
+        await run.finish('', verified)
+        [booking] = desk.bookings()
+        assert (booking['area'], booking['service'], booking['provider']) == ('Gurugram', 'Plumbing', 'Urban Company')
+        assert f'Urban Company ref {reference}' in booking['details']
+
+    asyncio.run(scenario())
+
+
+def test_urban_company_uses_the_callers_hindi_for_scope_and_ignores_stale_emergencies(monkeypatch):
+    from app import browser_agent
+
+    async def scenario():
+        desk = Desk(':memory:')
+        session = desk.start_session('Hindi', 'Gurugram')['id']
+        call = live_module.Call(AsyncMock(), desk, FakeLive([]), session, 'Hindi', 'Gurugram',
+                                agents=object(), helper=True, helper_version='1.4.0')
+        execute = AsyncMock()
+        monkeypatch.setattr(browser_agent, 'execute', execute)
+        call.heard = 'There are sparks coming from my socket.'
+        await call.commit_customer()
+        assert (await call.offer_partners('home'))['emergency']
+        request = 'UrbanClap पर सफाई का सिर्फ दाम दिखाओ, बुक मत करना।'
+        call.heard = request
+        await call.commit_customer()
+        assert (await call.book_on_website('urbancompany', 'Book a cleaning service in Gurugram.'))['started']
+        await call.web_runner
+        task = execute.await_args.args[3]
+        assert task.partition('\n\nLive summary:')[0] == request and 'sparks' not in task
+        await call.on_web({'type': 'ask', 'kind': 'choice', 'reason': 'Which cleaning option should I show?'})
+        reply = 'सिर्फ बाथरूम की सफाई के दाम दिखाओ।'
+        call.heard = reply
+        await call.commit_customer()
+        assert (await call.tell_website('Book a bathroom cleaning.'))['ok']
+        assert (await call.web.answers.get())['value'] == reply
+        assert 'error' in await call.tell_website('Confirm the booking.')
+        call.web.private = True
+        call.heard = 'My private address'
+        await call.commit_customer()
+        assert not call.home_followup
+
+    asyncio.run(scenario())
 
 
 def test_a_quiet_call_is_kept_open_only_while_the_website_agent_works(monkeypatch):

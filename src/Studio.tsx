@@ -4,7 +4,7 @@ import { ArrowDownToLine, ArrowUpRight, AudioLines, BusFront, CalendarClock, Car
 import { Waveform } from './Waveform'
 import { Orb } from './Orb'
 import { SaathiBrowser } from './SaathiBrowser'
-import type { AgentSite, AskKind, WebView } from './agent'
+import type { AgentSite, AskKind, PartnerKind, WebView } from './agent'
 import type { VoiceMode } from './main'
 import { describe, phaseLabel, presets, priceLabel, progressing, quote, regionOf, sampleFor, showsArea, turnLatency, verticalOf, type Area, type Caption, type Category, type Language, type Phase, type Session, type Vertical } from './demo'
 
@@ -36,8 +36,8 @@ function tilt(event: ReactPointerEvent<HTMLElement>) {
 }
 function untilt(event: ReactPointerEvent<HTMLElement>) { event.currentTarget.style.setProperty('--rx', '0deg'); event.currentTarget.style.setProperty('--ry', '0deg') }
 
-export const icons: Record<Category, typeof Wrench> = { Plumbing: Wrench, Electrical: Zap, 'AC service': Snowflake, Cleaning: Sparkles, 'Restaurant table': UtensilsCrossed, Cab: CarTaxiFront, Train: TrainFront, Bus: BusFront, Flight: Plane }
-const classes: Record<Category, string> = { Plumbing: 'water', Electrical: 'electric', 'AC service': 'cool', Cleaning: 'clean', 'Restaurant table': 'dine', Cab: 'travel', Train: 'travel', Bus: 'travel', Flight: 'travel' }
+export const icons: Record<Category, typeof Wrench> = { 'Home service': Wrench, Plumbing: Wrench, Electrical: Zap, 'AC service': Snowflake, Cleaning: Sparkles, 'Restaurant table': UtensilsCrossed, Cab: CarTaxiFront, Train: TrainFront, Bus: BusFront, Flight: Plane }
+const classes: Record<Category, string> = { 'Home service': 'water', Plumbing: 'water', Electrical: 'electric', 'AC service': 'cool', Cleaning: 'clean', 'Restaurant table': 'dine', Cab: 'travel', Train: 'travel', Bus: 'travel', Flight: 'travel' }
 export const categoryClass = (category: Category) => classes[category]
 const verticalName: Record<Vertical, string> = { home: 'Home', dining: 'Dining', travel: 'Travel' }
 // How each vertical names the booking card fields.
@@ -65,7 +65,7 @@ export function Studio(props: Props) {
   const live = voice.mode !== 'sim'
   const gemini = voice.mode === 'gemini'
   const [transcript, setTranscript] = useState(false)
-  const [browserRequest, setBrowserRequest] = useState<{ kind: 'cab' | 'table' }>()
+  const [browserRequest, setBrowserRequest] = useState<{ kind: PartnerKind }>()
   const isBusy = !!session && progressing(session.phase) || voice.speaking
   const current = session?.phase
   const websiteBooking = session?.trace.some(step => step.status === 'done' && (step.tool === 'book_on_website' || step.tool === 'web_booking'))
@@ -106,6 +106,7 @@ export function Studio(props: Props) {
     {session?.emergency && <div className="emergency" role="alert"><ShieldCheck size={18} /><span><strong>Safety handoff.</strong> Move to safety and call local emergency services in immediate danger. This demo cannot dispatch help.</span></div>}
     {props.web.state !== 'running' && !props.web.choices && <section className="browser-shortcuts" aria-label="Book on a partner website">
       <span><Globe2 size={17} /> Book on a partner website</span>
+      <button onClick={() => setBrowserRequest({ kind: 'home' })}><Wrench size={15} />Book a home service</button>
       <button onClick={() => setBrowserRequest({ kind: 'cab' })}><CarTaxiFront size={15} />Find a cab</button>
       <button onClick={() => setBrowserRequest({ kind: 'table' })}><UtensilsCrossed size={15} />Reserve a table</button>
     </section>}

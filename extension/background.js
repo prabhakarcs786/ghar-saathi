@@ -1,7 +1,7 @@
 // GharSaathi helper: carries out Saathi's browser steps in a partner tab in the Studio window.
 // It accepts a fixed set of operations from the GharSaathi Studio page; it never runs code sent to it.
 
-const HOSTS = ['district.in', 'zomato.com', 'swiggy.com', 'uber.com', 'olacabs.com', 'redbus.in']
+const HOSTS = ['urbancompany.com', 'district.in', 'zomato.com', 'swiggy.com', 'uber.com', 'olacabs.com', 'redbus.in']
 const WIDTH = 1100, HEIGHT = 760, FRAME_MS = 350
 const MAC = navigator.userAgent.includes('Mac')
 const FIELDS = {
@@ -11,19 +11,44 @@ const FIELDS = {
 const HIDE = `${FIELDS.phone}, ${FIELDS.otp}, input[type=password] { -webkit-text-security: disc !important; }`
 const PAYMENT_FIELD = /cc-|card[\s_-]?(?:number|num|holder|no\b)|expir(?:ation|y|es?)|cvv|cvc|(?:\b|_)(?:upi|vpa)/i
 const PAYMENT_FRAME = /payment|checkout|card.?number|secure.?card|cvv|cvc|razorpay|cashfree|payu\.in|stripe\.com/i
+const URBAN_LOCATION = ':is([data-key="locationSearch"] [tabindex="0"], [data-testid="header-address"], [data-testid="header-mobile-address"] button, [data-testid="header-desktop-row"] > button:first-of-type:not([data-testid="profile-button"]))'
+// UC renders its desktop cart summary as a focusable div containing an unlabelled SVG.
+const URBAN_CART = '[data-key="categoryCartSummary"], [data-testid*="cart" i], [data-key*="cart" i], [data-icon*="cart" i], [aria-label*="cart" i], [title*="cart" i], [alt*="cart" i], [aria-label*="basket" i], [title*="basket" i], [data-testid*="basket" i]'
 // Evaluate locally before exposing pixels or sending input. Only the boolean leaves the page.
-function privateScreen(paymentField, paymentFrame) {
+function privateScreen(paymentField, paymentFrame, locationControl, purpose) {
   if (/\/(?:pay|payment|checkout|login|sign-?in)\/?$/i.test(location.pathname)) return true
-  return [...document.querySelectorAll('input, iframe')].some(el => {
+  const urban = location.hostname === 'urbancompany.com' || location.hostname?.endsWith('.urbancompany.com')
+  if (urban) {
+    if (/(?:^|\/)(?:saved-addresses|add-address|address-details|addresses)(?:\/|$)/i.test(location.pathname)) return true
+    const pageText = document.body?.innerText || ''
+    if (/^(?:saved addresses|(?:select|choose) (?:a |your )?saved address|(?:enter|add) address details)\s*$/im.test(pageText)) return true
+    if (document.documentElement.hasAttribute('data-orion-sheet-open') && /^use (?:my )?current location\s*$/im.test(pageText)) return true
+    // The catalogue header can show the customer's complete saved address even before checkout.
+    if (!document.getElementById('__gharsaathi_location')) {
+      const style = document.createElement('style')
+      style.id = '__gharsaathi_location'
+      style.textContent = `${locationControl} p, #ucAppSplash .cv-tx { visibility: hidden !important } ${locationControl}::after { content: "Location"; position: absolute; left: 42px; top: 50%; transform: translateY(-50%); pointer-events: none }`
+      document.documentElement.appendChild(style)
+    }
+  }
+  return [...document.querySelectorAll('input, textarea, iframe')].some(el => {
     const box = el.getBoundingClientRect(), style = getComputedStyle(el)
     if (!box.width || !box.height || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false
     if (el !== document.activeElement && (box.bottom <= 0 || box.right <= 0 || box.top >= innerHeight || box.left >= innerWidth)) return false
     if (el.tagName === 'IFRAME') return paymentFrame.test([el.src, el.name, el.title].join(' '))
     const hint = [el.autocomplete, el.name, el.id, el.placeholder, el.getAttribute('aria-label')].join(' ')
+    if (urban) {
+      // UC's city and society search suggests individual landmarks rather than whole-city service areas.
+      if (purpose(el).locationField) return true
+      const labels = [...(el.labels || [])].map(label => label.innerText)
+      const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => document.getElementById(id)?.textContent)
+      const words = [hint, ...labels, ...labelled].join(' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ')
+      if (/\b(?:street address|address line\s*[123]|(?:full|complete|exact|home|service) address|(?:flat|house|apartment|unit|building|door|floor)\s*(?:no\.?|number|name)\b|house\s*\/\s*flat|flat\s*\/\s*house)\b/i.test(words)) return true
+    }
     return el.type === 'password' || el.type === 'tel' || paymentField.test(hint) || /one-time-code|otp|username|mobile.?number|phone.?number/i.test(hint)
   })
 }
-const PRIVATE_SCREEN = `(${privateScreen})(${PAYMENT_FIELD}, ${PAYMENT_FRAME})`
+const PRIVATE_SCREEN = `(${privateScreen})(${PAYMENT_FIELD}, ${PAYMENT_FRAME}, ${JSON.stringify(URBAN_LOCATION)}, ${fieldPurpose})`
 function fieldPurpose(field) {
   const labels = [...(field.labels || [])].map(label => label.innerText)
   for (const id of (field.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) labels.push(document.getElementById(id)?.textContent)
@@ -48,7 +73,12 @@ const PROBE = `([x, y, final]) => {
   if (!el || el === document.body || el === document.documentElement) return null;
   const control = el.closest('button, a, input, [role=button], label, select, textarea, geolocation, permission[type~="geolocation" i]') || el.closest('[aria-label], [title]') || el;
   const field = el.closest('input, textarea, [contenteditable=true]') || (control.tagName === 'LABEL' ? control.control : null);
-  const text = (control.innerText || control.value || control.getAttribute('aria-label') || '').trim().slice(0, 80);
+  const privateHeader = document.getElementById('__gharsaathi_location') && el.closest(${JSON.stringify(URBAN_LOCATION)});
+  const text = privateHeader ? 'Location' : (control.innerText || control.value || control.getAttribute('aria-label') || '').trim().slice(0, 80);
+  const link = document.getElementById('__gharsaathi_location') && el.closest('a[href]');
+  const linkPath = link && link.protocol === 'https:' && (link.hostname === 'urbancompany.com' || link.hostname.endsWith('.urbancompany.com')) ? link.pathname : undefined;
+  const action = el.closest('a,button,[role=button],[tabindex="0"]');
+  const cartControl = !!document.getElementById('__gharsaathi_location') && !!(el.closest(${JSON.stringify(URBAN_CART)}) || action?.querySelector(${JSON.stringify(URBAN_CART)}) || (linkPath && /(?:^|\\/)(?:cart|basket|checkout)(?:\\/|$)/i.test(linkPath)));
   const {hint, locationField, search} = field ? (${fieldPurpose})(field) : {hint: '', locationField: false, search: false};
   const deviceLocation = (!field || control.matches('input[type=button], input[type=submit]')) && (${requestsDeviceLocation})(control);
   const clickable = control.matches('button, a, input[type=submit], input[type=button], [role=button]');
@@ -57,7 +87,7 @@ const PROBE = `([x, y, final]) => {
   const credential = !!field && /otp|one-time|phone|mobile|password|username|e-?mail|\\btel\\b/i.test(hint);
   const payment = (!!field && ${PAYMENT_FIELD}.test(hint)) || (clickable && /\\b(pay(?:ment)?|checkout|check out|upi)\\b/i.test(text))
     || (el.tagName === 'IFRAME' && ${PAYMENT_FRAME}.test([el.src, el.name, el.title].join(' ')));
-  return {text: credential || locationField || (payment && field) ? '' : text, here, locationField, deviceLocation, search, final: clickable && new RegExp(final, 'i').test(text), credential, payment};
+  return {text: credential || locationField || (payment && field) ? '' : text, here, locationField: !!privateHeader || locationField, addressPicker: !!privateHeader, linkPath, cartControl, deviceLocation, search, final: clickable && new RegExp(final, 'i').test(text), credential, payment};
 }`
 function focusSearchField(purpose) {
   const fields = [...document.querySelectorAll('input')].filter(field => {
@@ -167,8 +197,16 @@ async function release(ending, keepTab = false) {
   clearInterval(ending.frames)
   clearInterval(ending.keepAlive)
   if (ending.tabId === null) return
-  if (ending.attached) await chrome.debugger.detach({ tabId: ending.tabId }).catch(() => undefined)
+  if (ending.attached) await detach(ending)
   if (!keepTab && ending.mode !== 'private' && ending.mode !== 'resuming') await chrome.tabs.remove(ending.tabId).catch(() => undefined)
+}
+
+async function detach(session) {
+  const target = { tabId: session.tabId }
+  if (session.host === 'urbancompany.com') {
+    await chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: "document.getElementById('__gharsaathi_location')?.remove()" }).catch(() => undefined)
+  }
+  await chrome.debugger.detach(target).catch(() => undefined)
 }
 
 async function attach(session, epoch) {
@@ -196,7 +234,7 @@ async function pause(session, detected = false) {
     session.handoff = (async () => {
       if (session.attached) {
         session.attached = false
-        await chrome.debugger.detach({ tabId: session.tabId }).catch(() => undefined)
+        await detach(session)
       }
       if (run === session && session.mode === 'private') {
         await chrome.tabs.update(session.tabId, { active: true }).catch(() => undefined)
@@ -231,7 +269,7 @@ async function resume(session) {
     return { paused: false }
   } catch (error) {
     if (run === session) await pause(session)
-    if (error instanceof PrivateStep) throw new Error('Finish the private step and return to a partner page without payment or sign-in fields, then resume.')
+    if (error instanceof PrivateStep) throw new Error('Finish the private step and return to a partner page without address, payment or sign-in details, then resume.')
     throw error
   }
 }
@@ -331,8 +369,12 @@ async function viewportPoint(session, send, point) {
 }
 
 async function checkLocationActivation(session, read, x, y) {
-  const deviceLocation = await read(`(${PROBE})(${JSON.stringify([x, y, '(?!)'])})?.deviceLocation === true`)
-  if (deviceLocation === true) {
+  const target = await read(`(${PROBE})(${JSON.stringify([x, y, '(?!)'])})`)
+  if (target?.addressPicker) {
+    await pause(session)
+    throw new PrivateStep('Choose your service location yourself in the Urban Company tab. Return to Studio after closing the location picker.')
+  }
+  if (target?.deviceLocation) {
     await pause(session)
     throw new PrivateStep('Choose a city manually, or use the current-location control and decide any Chrome permission in the partner tab. Resume Saathi after the location is selected.')
   }
