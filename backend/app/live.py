@@ -460,6 +460,7 @@ class Call:
             summary = str(event.get('summary') or event.get('message') or '')
             reference = event.get('reference')
             booked = None
+            browsed = kind == 'done' and event.get('browsed') is True and not event.get('stopped') and not reference
             if kind == 'done' and not event.get('stopped') and reference:
                 with contextlib.suppress(Refused, NotFound):
                     if event.get('handed_back') and not event.get('booking'):
@@ -467,13 +468,17 @@ class Call:
                         # The current page attests only to this partner and its reference.
                         await asyncio.to_thread(self.desk.web_review, session, self.web_site.name, '', None)
                     booked = await asyncio.to_thread(self.desk.web_booked, session, self.web_site.name, reference)
-            if not booked:
+            if browsed:
+                await asyncio.to_thread(self.desk.web_search_finished, session, summary)
+            elif not booked:
                 await asyncio.to_thread(self.desk.web_stopped, session, summary or 'The website booking stopped.')
             await self.commit_customer()
             self.web, self.web_pending, self.web_question = None, None, False
             await self.snapshot()
             if booked:
                 await self.tell(f'Website update: booked on {self.web_site.name} with reference {reference}. Tell the customer the verified reference.')
+            elif browsed:
+                await self.tell(f'Website search on {self.web_site.name}: {summary} Share the search result with the customer.')
             elif self.web_site.real:
                 await self.tell(f'Website update: {summary} A booking was not verified by Studio. Ask the customer to check with the partner before trying again.')
             else:

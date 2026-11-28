@@ -177,8 +177,13 @@ def test_extension_moves_from_the_search_launcher_to_an_actual_result(tmp_path):
     from playwright.async_api import async_playwright
     from app.helper import Bridge
 
-    fixture = '''<button style="position:absolute;left:20%;top:15px;width:150px;height:40px" onclick="searchBox.hidden=!searchBox.hidden">Search for restaurant and food</button>
-    <input id="searchBox" style="position:absolute;left:10%;top:100px" placeholder="Search restaurants" hidden oninput="document.querySelector('output').textContent=this.value==='Ram Dhaba'?'Ram Dhaba, Gurugram':''"><output></output>'''
+    fixture = '''<button id="launcher" style="position:absolute;left:20%;top:15px;width:150px;height:40px" onclick="searchBox.hidden=!searchBox.hidden">Search for restaurant and food</button>
+    <input id="searchBox" style="position:absolute;left:10%;top:100px" placeholder="Search restaurants" hidden
+      oninput="result.textContent=this.value==='Shri Ram Dhaba' && selected.textContent==='Gurugram' ? 'Shri Ram Dhaba, Gurugram' : ''">
+    <input id="city" style="position:absolute;left:10%;top:150px" placeholder="Search city, area or locality" oninput="suggestion.hidden=this.value!=='Gurugram'">
+    <button id="suggestion" style="position:absolute;left:10%;top:185px" hidden onclick="selected.textContent='Gurugram'">Gurugram, Haryana</button>
+    <span id="selected">Select a city</span><output id="result"></output>
+    <button id="gps" style="position:absolute;left:10%;top:220px" onclick="document.title='GPS invoked'">Use current location</button>'''
     async def scenario():
         extension = Path(__file__).resolve().parents[2] / 'extension'
         async with async_playwright() as playwright:
@@ -206,19 +211,31 @@ def test_extension_moves_from_the_search_launcher_to_an_actual_result(tmp_path):
                     await partner.goto('https://www.swiggy.com/dineout')
                     assert await partner.get_by_text('Search for restaurant and food').is_visible()
                     socket = FakeSocket([])
-                    run = Run(None, socket.send_json, REAL['swiggy'], 'Find Ram Dhaba', remote)
-                    point = await partner.locator('button').evaluate('''button => {
-                        const r = button.getBoundingClientRect();
-                        return {x: (r.x + r.width / 2) * 1000 / visualViewport.width, y: (r.y + r.height / 2) * 1000 / visualViewport.height};
-                    }''')
+                    run = Run(None, socket.send_json, REAL['swiggy'], 'Find Shri Ram Dhaba in Gurugram', remote, area='Indiranagar')
+                    assert 'Indiranagar, Bengaluru' in run.system and 'caller requested first' in run.system
+                    async def partner_point(selector):
+                        return await partner.locator(selector).evaluate('''element => {
+                            const r = element.getBoundingClientRect();
+                            return {x: (r.x + r.width / 2) * 1000 / visualViewport.width, y: (r.y + r.height / 2) * 1000 / visualViewport.height};
+                        }''')
+                    point = await partner_point('#launcher')
                     assert await run.act('click', point.copy()) == {}
-                    assert await run.act('type', {**point, 'text': 'Ram Dhaba'}) == {}
-                    assert await partner.locator('output').inner_text() == 'Ram Dhaba, Gurugram'
-                    assert [ev['action'] for ev in socket.sent if ev['type'] == 'step'] == ['click', 'type']
-                    assert 'already' in (await run.act('type', {**point, 'text': 'Ram Dhaba'}))['error']
+                    await partner.locator('#searchBox').focus()
+                    with pytest.raises(HandoffRequested, match='device location'):
+                        await run.act('click', await partner_point('#gps'))
+                    assert await partner.title() != 'GPS invoked'
+                    assert await run.act('type', {**await partner_point('#city'), 'text': 'Gurugram'}) == {}
+                    assert await partner.locator('#searchBox').input_value() == ''
+                    assert await partner.locator('#city').input_value() == 'Gurugram'
+                    assert await run.act('click', await partner_point('#suggestion')) == {}
+                    assert await partner.locator('#selected').inner_text() == 'Gurugram'
+                    assert await run.act('type', {**point, 'text': 'Shri Ram Dhaba'}) == {}
+                    assert await partner.locator('output').inner_text() == 'Shri Ram Dhaba, Gurugram'
+                    assert [ev['action'] for ev in socket.sent if ev['type'] == 'step'] == ['click', 'type', 'click', 'type']
+                    assert 'already' in (await run.act('type', {**point, 'text': 'Shri Ram Dhaba'}))['error']
                     await partner.locator('#searchBox').fill('')
                     with pytest.raises(HandoffRequested):
-                        await run.act('type', {**point, 'text': 'Ram Dhaba'})
+                        await run.act('type', {**point, 'text': 'Shri Ram Dhaba'})
                     assert await partner.locator('#searchBox').input_value() == ''
 
                     await partner.set_content('<input placeholder="Search restaurants"><input placeholder="Search restaurants">')
@@ -268,6 +285,40 @@ def test_keep_location_blocks_city_changes_before_input_and_accepts_later_caller
             assert await cab.act('type', {**await centre(page, '#pickup'), 'intent': 'Set location for pickup', 'text': 'MG Road'}) == {}
             assert await page.locator('#pickup').input_value() == 'MG Road'
             await browser.close()
+    asyncio.run(scenario())
+
+
+def test_named_restaurant_lookup_surfaces_a_choice_before_it_can_finish():
+    async def scenario():
+        socket = FakeSocket([])
+        class Results:
+            url = 'https://www.district.in/dining/ncr/restaurants'
+            async def evaluate(self, script):
+                return 'Gurugram\nNo matching restaurants'
+            async def screenshot(self, **options):
+                return b'restaurant screenshot'
+        task = 'Find Shri Ram Dhaba in Gurugram'
+        run = Run(None, socket.send_json, REAL['district'], task, Results(), area='Indiranagar')
+        decisions = []
+        async def decide(parts):
+            decisions.append(parts[0].text)
+            return types.Content(role='model', parts=said('Your booking is confirmed with id XX-98765'))
+        run.decision = decide
+        run.answers.put_nowait({'kind': 'choice', 'value': 'Stop here, thanks.'})
+        await run.run()
+        assert len(decisions) == 3 and 'Recheck the active search city' in decisions[1]
+        assert [e['kind'] for e in socket.sent if e['type'] == 'ask'] == ['choice']
+        assert socket.sent[-1]['browsed'] and 'XX-98765' not in str(socket.sent)
+        assert not any(e.get('reference') for e in socket.sent)
+
+        # A request to book, or a customer returning after checkout, still needs evidence.
+        for request, handed_back in [('Find it and book a table', False), (task, True)]:
+            socket.sent.clear()
+            other = Run(None, socket.send_json, REAL['district'], request, Results())
+            other.handed_back = handed_back
+            other.decision = decide
+            await other.run()
+            assert not socket.sent[-1].get('browsed') and 'could not verify' in socket.sent[-1]['summary']
     asyncio.run(scenario())
 
 

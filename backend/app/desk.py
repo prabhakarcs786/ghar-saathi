@@ -351,6 +351,13 @@ class Desk:
             return {}, reason[:300], 'hold'
         self._run('book_on_website', session_id, action)
 
+    def web_search_finished(self, session_id: str, summary: str) -> None:
+        def action(db: sqlite3.Connection, session: sqlite3.Row):
+            if session['phase'] == 'matching':
+                self._update(db, session_id, phase='listening')
+            return {}, summary[:300], 'done'
+        self._run('website_search', session_id, action)
+
     def _notify(self, db: sqlite3.Connection, booking_id: str, text: str) -> None:
         started = time.perf_counter()
         db.execute("insert into notices (booking_id, channel, to_phone, text, at) values (?, 'WhatsApp', ?, ?, ?)", (booking_id, rules.CUSTOMER_PHONE, text, self.clock()))

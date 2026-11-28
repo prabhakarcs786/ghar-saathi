@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,6 +42,24 @@ def done() -> Step:
 
 WAIT = 'wait-for-tool-response'
 CUSTOMER = 'wait-for-customer'
+
+
+def test_finished_restaurant_search_is_spoken_and_leaves_the_call_open():
+    from app.browser_agent import REAL
+
+    async def scenario():
+        desk, live = Desk(':memory:'), FakeLive([])
+        session = desk.start_session('English', 'Gurugram')['id']
+        desk.web_started(session, 'District', 'Find Shri Ram Dhaba in Gurugram')
+        call = live_module.Call(AsyncMock(), desk, live, session, 'English', 'Gurugram')
+        call.web_session, call.web_site = session, REAL['district']
+        summary = 'You looked at the Shri Ram Dhaba branches on Sohna Road and in Sector 37.'
+        await call.on_web({'type': 'done', 'browsed': True, 'summary': summary})
+        result = desk.session(session)
+        assert result['phase'] == 'listening' and result['events'][-1]['tool'] == 'website_search'
+        assert summary in live.notes[-1] and 'check with the partner' not in live.notes[-1]
+        assert not desk.bookings()
+    asyncio.run(scenario())
 
 
 class FakeLive:

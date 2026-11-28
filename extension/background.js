@@ -24,27 +24,46 @@ function privateScreen(paymentField, paymentFrame) {
   })
 }
 const PRIVATE_SCREEN = `(${privateScreen})(${PAYMENT_FIELD}, ${PAYMENT_FRAME})`
+function fieldPurpose(field) {
+  const labels = [...(field.labels || [])].map(label => label.innerText)
+  for (const id of (field.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) labels.push(document.getElementById(id)?.textContent)
+  const hint = [field.type, field.name, field.id, field.autocomplete, field.inputMode, field.placeholder,
+    field.getAttribute('role'), field.getAttribute('aria-label'), ...labels].join(' ')
+  const words = hint.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ')
+  const area = /\b(?:city|locality|location|area|landmark|neighbou?rhood|address|postcode|postal code|pin ?code)\b/i.test(words)
+  const venue = /\b(?:restaurants?|venues?|cuisines?|dishes)\b/i.test(words)
+  const route = /\b(?:pick ?up|drop ?off|destination)\b/i.test(words)
+  const locationField = area && !venue && !route
+  return { hint, locationField, search: !locationField && /search|restaurant name/i.test(words) }
+}
+function requestsDeviceLocation(control) {
+  if (control.matches('geolocation, permission[type~="geolocation" i]')) return true
+  const labelled = (control.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => document.getElementById(id)?.textContent).join(' ')
+  const names = [control.getAttribute('aria-label'), labelled, control.title, control.innerText, control.matches('input[type=button], input[type=submit]') ? control.value : '']
+  return names.some(name => name && /^(?:(?:use|get|share|find)\s+(?:(?:my|your|device|current|precise|live)\s+)+location|(?:auto[- ]?)?detect\s+(?:(?:my|your|current)\s+)*location|allow\s+(?:access to\s+)?(?:(?:my|your|current)\s+)*location|enable\s+location|(?:use|enable)\s+gps|locate me|current location\s*$)\b/i.test(name.trim()))
+}
 // Same check as the server's PROBE: what is under a point, whether it books or pays, and whether it is a sign-in field.
 const PROBE = `([x, y, final]) => {
   const el = x === null ? document.activeElement : document.elementFromPoint(x, y);
   if (!el || el === document.body || el === document.documentElement) return null;
-  const control = el.closest('button, a, input, [role=button], label, select, textarea') || el;
+  const control = el.closest('button, a, input, [role=button], label, select, textarea, geolocation, permission[type~="geolocation" i]') || el.closest('[aria-label], [title]') || el;
   const field = el.closest('input, textarea, [contenteditable=true]') || (control.tagName === 'LABEL' ? control.control : null);
   const text = (control.innerText || control.value || control.getAttribute('aria-label') || '').trim().slice(0, 80);
-  const hint = field ? [field.type, field.name, field.id, field.autocomplete, field.getAttribute('inputmode'), field.placeholder, field.getAttribute('aria-label')].join(' ') : '';
+  const {hint, locationField, search} = field ? (${fieldPurpose})(field) : {hint: '', locationField: false, search: false};
+  const deviceLocation = (!field || control.matches('input[type=button], input[type=submit]')) && (${requestsDeviceLocation})(control);
   const clickable = control.matches('button, a, input[type=submit], input[type=button], [role=button]');
   const active = document.activeElement, box = active && active.matches('input, textarea, [contenteditable=\"\"], [contenteditable=true]') ? active.getBoundingClientRect() : null;
-  const here = !!box && x !== null && x >= box.left - 30 && x <= box.right + 30 && y >= box.top - 30 && y <= box.bottom + 30;
+  const here = !!box && x !== null && (field ? active === field : x >= box.left - 30 && x <= box.right + 30 && y >= box.top - 30 && y <= box.bottom + 30);
   const credential = !!field && /otp|one-time|phone|mobile|password|username|e-?mail|\\btel\\b/i.test(hint);
   const payment = (!!field && ${PAYMENT_FIELD}.test(hint)) || (clickable && /\\b(pay(?:ment)?|checkout|check out|upi)\\b/i.test(text))
     || (el.tagName === 'IFRAME' && ${PAYMENT_FRAME}.test([el.src, el.name, el.title].join(' ')));
-  return {text: credential || (payment && field) ? '' : text, here, search: !!field && /search/i.test(hint), final: clickable && new RegExp(final, 'i').test(text), credential, payment};
+  return {text: credential || locationField || (payment && field) ? '' : text, here, locationField, deviceLocation, search, final: clickable && new RegExp(final, 'i').test(text), credential, payment};
 }`
-function focusSearchField() {
+function focusSearchField(purpose) {
   const fields = [...document.querySelectorAll('input')].filter(field => {
     if (!['text', 'search'].includes(field.type) || field.disabled || field.readOnly || field.closest('[inert],[aria-hidden="true"]')) return false
-    const hint = [field.type, field.placeholder, field.name, field.id, field.autocomplete, field.inputMode, field.getAttribute('aria-label'), field.getAttribute('role'), ...[...field.labels].map(label => label.innerText)].join(' ')
-    if (!/search|restaurant name/i.test(hint) || /otp|password|phone|tel\b|mobile|one-time|address|location|postcode|e-?mail|card|upi/i.test(hint)) return false
+    const { hint, search } = purpose(field)
+    if (!search || /otp|password|phone|tel\b|mobile|one[ -]time|e[ -]?mail|card|upi/i.test(hint)) return false
     const box = field.getBoundingClientRect(), style = getComputedStyle(field)
     return box.width > 0 && box.height > 0 && style.visibility === 'visible' && style.opacity !== '0' && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === field
   })
@@ -76,7 +95,7 @@ function visibleAddress(url) {
 }
 const number = (value, low, high) => Math.min(high, Math.max(low, Number(value) || 0))
 class PrivateStep extends Error {
-  constructor() { super('You have control of the partner tab. Resume from Studio when you are back on the partner website.') }
+  constructor(message = 'You have control of the partner tab. Resume from Studio when you are back on the partner website.') { super(message) }
 }
 function checkOwner(session, epoch, mode = 'agent') {
   if (run !== session) throw new Error('The partner session has ended.')
@@ -311,6 +330,14 @@ async function viewportPoint(session, send, point) {
   }
 }
 
+async function checkLocationActivation(session, read, x, y) {
+  const deviceLocation = await read(`(${PROBE})(${JSON.stringify([x, y, '(?!)'])})?.deviceLocation === true`)
+  if (deviceLocation === true) {
+    await pause(session)
+    throw new PrivateStep('Choose a city manually, or use the current-location control and decide any Chrome permission in the partner tab. Resume Saathi after the location is selected.')
+  }
+}
+
 async function perform(session, op, args, send, read) {
   switch (op) {
     case 'navigate': {
@@ -342,6 +369,7 @@ async function perform(session, op, args, send, read) {
       session.mouse = { x: number(args.x, 0, WIDTH), y: number(args.y, 0, HEIGHT) }
       const { x, y } = await viewportPoint(session, send, session.mouse)
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+      await checkLocationActivation(session, read, x, y)
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount })
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount })
       return {}
@@ -364,14 +392,17 @@ async function perform(session, op, args, send, read) {
       }
       return {}
     }
-    case 'key': await key(send, args.combo); return {}
+    case 'key':
+      if (/(?:^|\+)(?:Enter|Space)$/.test(String(args.combo))) await checkLocationActivation(session, read, null, null)
+      await key(send, args.combo)
+      return {}
     case 'probe': {
       const final = String(args.final || '').slice(0, 300)
       const point = args.x == null ? { x: null, y: null } : await viewportPoint(session, send, { x: number(args.x, 0, WIDTH), y: number(args.y, 0, HEIGHT) })
       return { info: await read(`(${PROBE})(${JSON.stringify([point.x, point.y, final])})`) }
     }
     case 'text': return { text: await read("(document.querySelector('main,[role=main]') || document.body)?.innerText.slice(0, 20000) || ''") }
-    case 'focused': return { focused: await read(args.recoverSearch === true ? `(${focusSearchField})()` : `!!document.activeElement && document.activeElement.matches('input, textarea, [contenteditable=""], [contenteditable=true]')`) }
+    case 'focused': return { focused: await read(args.recoverSearch === true ? `(${focusSearchField})(${fieldPurpose})` : `!!document.activeElement && document.activeElement.matches('input, textarea, [contenteditable=""], [contenteditable=true]')`) }
     case 'count': {
       const selector = FIELDS[args.kind]
       if (!selector) throw new Error('Unknown field.')

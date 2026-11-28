@@ -52,15 +52,19 @@ KEYS = {'enter': 'Enter', 'return': 'Enter', 'tab': 'Tab', 'esc': 'Escape', 'esc
 PROBE = r"""([x, y, final]) => {
   const el = x === null ? document.activeElement : document.elementFromPoint(x, y);
   if (!el || el === document.body || el === document.documentElement) return null;
-  const control = el.closest('button, a, input, [role=button], label, select, textarea') || el;
+  const control = el.closest('button, a, input, [role=button], label, select, textarea, geolocation, permission') || el;
   const field = el.closest('input, textarea, [contenteditable=true]') || (control.tagName === 'LABEL' ? control.control : null);
   const text = (control.innerText || control.value || control.getAttribute('aria-label') || '').trim().slice(0, 80);
-  const hint = field ? [field.type, field.name, field.id, field.autocomplete, field.getAttribute('inputmode'), field.placeholder, field.getAttribute('aria-label')].join(' ') : '';
+  const hint = field ? [field.type, field.name, field.id, field.autocomplete, field.getAttribute('inputmode'), field.placeholder, field.getAttribute('aria-label'), ...[...(field.labels || [])].map(label => label.innerText)].join(' ') : '';
+  const words = hint.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+  const locationField = /\b(?:city|locality|location|area|landmark|neighbou?rhood|address|postcode|postal code|pin ?code)\b/i.test(words) && !/\b(?:restaurants?|venues?|cuisines?|dishes|pick ?up|drop ?off|destination)\b/i.test(words);
+  const search = !locationField && /search|restaurant name/i.test(hint);
+  const deviceLocation = control.matches('geolocation, permission[type~="geolocation" i]');
   const clickable = control.matches('button, a, input[type=submit], input[type=button], [role=button]');
   const active = document.activeElement, box = active && active.matches('input, textarea, [contenteditable=""], [contenteditable=true]') ? active.getBoundingClientRect() : null;
-  const here = !!box && x !== null && x >= box.left - 30 && x <= box.right + 30 && y >= box.top - 30 && y <= box.bottom + 30;
+  const here = !!box && (field ? active === field : x !== null && x >= box.left - 30 && x <= box.right + 30 && y >= box.top - 30 && y <= box.bottom + 30);
   const payment = (!!field && /cc-|card[\s_-]?(?:number|num|holder|no\b)|expir(?:ation|y|es?)|cvv|cvc|(?:\b|_)(?:upi|vpa)/i.test(hint)) || (clickable && /\b(pay(?:ment)?|checkout|check out|upi)\b/i.test(text));
-  return {text, here, payment, final: clickable && new RegExp(final, 'i').test(text), credential: !!field && /otp|one-time|phone|mobile|password|username|\btel\b/i.test(hint)};
+  return {text: locationField ? '' : text, here, payment, locationField, search, deviceLocation, final: clickable && new RegExp(final, 'i').test(text), credential: !!field && /otp|one[- ]time|phone|mobile|password|username|\btel\b/i.test(hint)};
 }"""
 FIELDS = {'phone': 'input[autocomplete=tel], input[type=tel], input[name*=phone i], input[name*=mobile i]',
           'otp': 'input[autocomplete=one-time-code], input[name*=otp i], input[id*=otp i]'}
@@ -351,14 +355,26 @@ LOCATION_CONTROL = re.compile(r'\b(?:change|switch|set|update|select|choose|dete
 RIDE_ROUTE_FIELD = re.compile(r'\b(?:pick[- ]?up|drop[- ]?off|destination)\b', re.I)
 DIRECTORY_CITY = re.compile(r'^/(?:(?:dining|city)/([^/]+)|([^/]+)/restaurants(?:/|$))', re.I)
 LOCATION_BLOCK = 'You asked to keep the current location. Use a restaurant or option already visible here, or ask the customer how to proceed.'
+DEVICE_LOCATION = re.compile(r'\b(?:(?:use|get|share|find)\s+(?:(?:my|your|device|current|precise|live)\s+)+location|(?:auto[- ]?)?detect\s+(?:(?:my|your|current)\s+)*location|allow\s+(?:access to\s+)?(?:(?:my|your|current)\s+)*location|enable location|(?:use|enable) gps|locate me)\b', re.I)
+GPS_HANDOFF = 'You can choose whether to share your device location on the partner tab. Click its location button and answer Chrome there, or select a city manually. Then resume Saathi.'
+RESTAURANT_SEARCH = """For restaurant name searches, check the partner's active search location in its header or picker. The dining directory URL and visible listings can be for one city while its search uses another.
+Use the city or locality the caller requested first, including Gurugram/Gurgaon within Delhi NCR. Preserve an explicit instruction to keep the current location. If the active search location is missing or different, use the site's manual city/area picker, enter the requested place, select its matching suggestion and verify the displayed selection before searching for the venue. Use a named locality ahead of the wider region. If the desired place is unclear, ask the caller.
+Device location is optional. Prefer manual city selection. If the caller wants GPS or the site requires device permission, use ask_user with kind takeover so they choose in Chrome.
+Search the full venue name and check both the name and the branch/area on the results. Similar spellings and suggestions from a different city are not a match. If results are empty, verify the selected location, query and loading state before reporting it. Use ask_user with kind choice to show the actual matching branch(es) or to ask which spelling, area or nearby alternative to try. Never describe a search as a booking."""
+LOOKUP = re.compile(r'\b(?:search|look up|look for|find|show|list|check|inspect|browse|explore)\b', re.I)
+TRANSACTION = re.compile(r'\b(?:book|reserve|confirm|pay|checkout|order)\b', re.I)
 
 
 class Run:
     """One task: the Computer Use loop, the customer's answers and the guard rails."""
 
-    def __init__(self, agents: Agents, emit: Emit, site: Site, task: str, page: Any, control: Control | None = None):
+    def __init__(self, agents: Agents, emit: Emit, site: Site, task: str, page: Any, control: Control | None = None, area: str = ''):
         self.agents, self.emit, self.site, self.task, self.page = agents, emit, site, task, page
         self.system = SYSTEM.format(site=site.name)
+        if site.real and site.kind == 'table':
+            self.system += '\n' + RESTAURANT_SEARCH
+            if area in rules.AREAS:
+                self.system += f' Studio area: {area}, {rules.region(area)}. Use it as the manual search location only if the caller gave no other place.'
         self.history: list[Any] = []
         self.control = control = control or Control()
         self.answers, self.stop = control.answers, control.stop
@@ -372,8 +388,12 @@ class Run:
         self.search_attempts: dict[str, tuple[tuple[str, str], int]] = {}
         self.customer_choices: list[str] = []
         self.final_controls: set[tuple[str, str]] = set()
+        original = task.partition('\n\nLive summary:')[0]
+        # Keep "find a table and book it" on the usual confirmation path.
+        requested = re.sub(r"\b(?:do not|don't|don’t|never|without)\s+(?:book(?:ing)?|reserv(?:e|ing)|pay(?:ing)?)\b", '', original, flags=re.I)
+        self.lookup = bool(site.real and site.kind == 'table' and LOOKUP.search(original) and not TRANSACTION.search(requested))
         self.keep_location = False
-        for words in task.partition('\n\nLive summary:')[0].splitlines():
+        for words in original.splitlines():
             self.location_instruction(words)
         self.handed_back = False
         self.opening_references: set[str] = set()
@@ -598,6 +618,7 @@ class Run:
                 return
         image = await self.snapshot()
         content = await self.decision([types.Part(text=f'Task from the customer: {self.task}\n{note}'), types.Part.from_bytes(data=image, mime_type='image/png')])
+        search_rechecked = False
         for _ in range(MAX_STEPS):
             self.check_control()
             calls = [part.function_call for part in content.parts or [] if part.function_call]
@@ -606,6 +627,23 @@ class Run:
                 text = await self.page.evaluate(TEXT)
                 self.check_control()
                 can_confirm = not self.site.real or self.handed_back or bool(self.final_controls)
+                if self.lookup and not can_confirm and not self.booking and not self.approved:
+                    if self.customer_choices:
+                        await self.send({'type': 'done', 'summary': f'Finished the restaurant search on {self.site.name}.', 'url': self.page.url, 'browsed': True})
+                        return
+                    # Surface the search result on both voice and typed runs. Free text from
+                    # the browser model cannot establish a venue, location or booking.
+                    if search_rechecked:
+                        reason = f'I could not verify a matching restaurant on {self.site.name}. Which restaurant name or area would you like me to try?'
+                        answer = await self.ask_user('choice', reason)
+                        prompt = answer['result']
+                    else:
+                        prompt = ('Recheck the active search city and the visible search results. Use the manual location picker if needed. '
+                                  'Show the matching venue and branch to the customer using ask_user with kind choice. If there is no verified match, ask what to try next.')
+                    search_rechecked = True
+                    image = await self.snapshot()
+                    content = await self.decision([types.Part(text=prompt), types.Part.from_bytes(data=image, mime_type='image/png')])
+                    continue
                 await self.finish(said, self.reference(said, text) if can_confirm else None)
                 return
             outcomes = [(call, await self.act(call.name, dict(call.args or {}))) for call in calls]
@@ -693,8 +731,10 @@ class Run:
             if info.get('credential'):
                 raise HandoffRequested('Complete sign-in privately in the partner tab.')
             label = info.get('text', '').strip()
-            if not escape and (self.changing_location(label) or (self.keep_location and self.site.kind == 'table' and label.lower() in ('city', 'location'))):
+            if not escape and (self.changing_location(label) or (self.keep_location and self.site.kind == 'table' and (info.get('locationField') or label.lower() in ('city', 'location')))):
                 raise Blocked(LOCATION_BLOCK)
+            if not escape and (info.get('deviceLocation') or DEVICE_LOCATION.match(label)):
+                raise HandoffRequested(GPS_HANDOFF)
         if typing and info['credential']:
             raise Blocked('This is a sign-in field. Call ask_user so the customer types it themselves.')
         if not typing and info['final']:
@@ -712,9 +752,11 @@ class Run:
 
     async def do(self, name: str, args: dict[str, Any], intent: str = '') -> None:
         page = self.page
-        if self.keep_location and name in ('click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'type', 'press_key', 'hotkey', 'navigate'):
+        if name in ('click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'type', 'press_key', 'hotkey', 'navigate'):
             if self.changing_location(intent):
                 raise Blocked(LOCATION_BLOCK)
+            if self.site.real and DEVICE_LOCATION.match(re.sub(r'^(?:click|tap|press)\s+(?:on\s+)?(?:the\s+)?[“"\']?', '', intent, flags=re.I)):
+                raise HandoffRequested(GPS_HANDOFF)
         x = args['x'] / 1000 * WIDTH if isinstance(args.get('x'), (int, float)) else None
         y = args['y'] / 1000 * HEIGHT if isinstance(args.get('y'), (int, float)) else None
         clicked, self.last_click = self.last_click, None
@@ -740,16 +782,20 @@ class Run:
                 if info and info.get('final'):
                     raise Blocked('That is a booking or payment control, not a text field.')
                 here = bool(info and info.get('here'))
-                remote_search = search and not here and getattr(page, 'remote', False)
+                # A launcher may open a different venue field. An actual input should
+                # receive its own click, especially the city field beside a venue field.
+                # Older helpers already expose search=True only for an editable search input.
+                targeted_field = bool(info and (info.get('locationField') or info.get('search')))
+                remote_search = search and not targeted_field and not here and getattr(page, 'remote', False)
                 recovered = remote_search and await page.focus_search()
-                if not here and not recovered and not (just_clicked and (search or await page.evaluate(FOCUSED))):
+                if not here and not recovered and (targeted_field or not (just_clicked and (search or await page.evaluate(FOCUSED)))):
                     await page.mouse.click(x, y)
                     await asyncio.sleep(0.35)
             focused = (recovered or await page.focus_search()) if remote_search else await page.evaluate(FOCUSED)
             field = await self.guard(None, None, typing=True)
             if not focused:
                 raise InputNotChanged('Text was not entered: the website did not open an editable field.')
-            search = search or self.is_search(field)
+            search = not (field and field.get('locationField')) and (search or self.is_search(field))
             if search:
                 self.count_search('type', query)
             verify = search and 0 < len(query.strip()) <= 80
@@ -893,7 +939,7 @@ async def execute(agents: Agents, site: Site, device: str, task: str, emit: Emit
             saved = not helper and agents.saved(device, site)
             await send({'type': 'opening', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper, 'task': task})
             async with (bridge.page(site, area) if helper else agents.page(site, device, area)) as page:
-                run = Run(agents, emit, site, task, page, control)
+                run = Run(agents, emit, site, task, page, control, area)
                 await send({'type': 'started', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper,
                             'split': getattr(page, 'split', False), 'saved_login': saved and not site.local, 'task': task})
                 main, stopper, frames = asyncio.create_task(run.run()), asyncio.create_task(control.stop.wait()), asyncio.create_task(run.stream())

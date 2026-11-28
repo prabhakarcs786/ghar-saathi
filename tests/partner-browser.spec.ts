@@ -22,13 +22,60 @@ async function helper(page: Page, op: string, args: Record<string, unknown> = {}
   }), { op, args })
 }
 
-for (const displayScale of [1, 2]) test(`the unpacked helper controls the native pane at ${displayScale}× and resumes on its receipt`, async () => {
+async function launchHelper(displayScale = 1) {
   const extension = resolve('extension')
-  const context = await chromium.launchPersistentContext('', {
+  return chromium.launchPersistentContext('', {
     channel: 'chromium', headless: true, deviceScaleFactor: displayScale, ignoreDefaultArgs: ['--disable-extensions'],
     args: [`--force-device-scale-factor=${displayScale}`, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
       '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'],
   })
+}
+
+test('the helper separates restaurant search, a city picker and device-location controls', async () => {
+  const context = await launchHelper()
+  try {
+    const studio = context.pages()[0]
+    await studio.route('http://127.0.0.1:5173/**', route => route.fulfill({ contentType: 'text/html', body: '<h1>Studio</h1>' }))
+    await studio.goto('http://127.0.0.1:5173/')
+    const url = 'https://www.district.in/dining/bangalore/restaurants'
+    await context.route(url, route => route.fulfill({ contentType: 'text/html', body: `
+      <label>Find a restaurant<input type="search" id="venue"></label>
+      <span id="city-label">City or locality</span><input id="city" type="search" aria-labelledby="city-label">
+      <button id="gps" aria-label="Use my current location"></button>
+      <button id="manual">Select a location</button><button id="confirm">Use this location</button>
+      <geolocation tabindex="0"></geolocation>
+    ` }))
+    const opened = await helper(studio, 'open', { url, site: 'district' })
+    expect(opened.ok, opened.error).toBe(true)
+    const partner = context.pages().find(page => page !== studio)!
+    await partner.goto(url)
+    const probe = () => helper(studio, 'probe', { x: null, y: null, final: 'pay' }).then(reply => reply.result.info)
+    await partner.locator('#city').fill('Example street')
+    expect(await probe()).toMatchObject({ locationField: true, search: false, deviceLocation: false, text: '' })
+    expect((await helper(studio, 'focused', { recoverSearch: true })).result.focused).toBe(true)
+    expect(await probe()).toMatchObject({ locationField: false, search: true })
+    await expect(partner.locator('#venue')).toBeFocused()
+    for (const selector of ['#gps', 'geolocation']) {
+      await partner.locator(selector).focus()
+      expect(await probe()).toMatchObject({ deviceLocation: true })
+    }
+    for (const selector of ['#manual', '#confirm']) {
+      await partner.locator(selector).focus()
+      expect(await probe()).toMatchObject({ deviceLocation: false })
+    }
+    await partner.locator('#gps').evaluate(button => { button.addEventListener('click', () => button.setAttribute('data-activated', 'yes')) })
+    await partner.locator('#gps').focus()
+    const gps = await helper(studio, 'key', { combo: 'Enter' })
+    expect(gps.result.privateRequired).toBe(true)
+    await expect(partner.locator('#gps')).not.toHaveAttribute('data-activated', 'yes')
+    expect((await helper(studio, 'resume')).ok).toBe(true)
+    await partner.locator('#manual').focus()
+    expect((await helper(studio, 'key', { combo: 'Enter' })).ok).toBe(true)
+  } finally { await context.close() }
+})
+
+for (const displayScale of [1, 2]) test(`the unpacked helper controls the native pane at ${displayScale}× and resumes on its receipt`, async () => {
+  const context = await launchHelper(displayScale)
   try {
     await context.route('https://m.uber.com/**', route => route.fulfill({
       contentType: 'text/html', body: route.request().url().endsWith('/receipt')
