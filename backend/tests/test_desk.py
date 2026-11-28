@@ -158,6 +158,28 @@ def test_reschedule_and_cancel_version_the_same_record_and_notify(desk: Desk):
     assert [notice['text'].split('. ')[0] for notice in booking['notices']] == [f'GharSaathi: Booking {session_id} confirmed', f'GharSaathi: Booking {session_id} rescheduled to Tomorrow, 9–10 AM with Ravi Kumar', f'GharSaathi: Booking {session_id} has been cancelled']
 
 
+def test_desk_tools_cannot_confirm_change_or_cancel_a_partner_website_booking(desk: Desk):
+    session_id = desk.start_session('English', 'Indiranagar')['id']
+    desk.web_started(session_id, 'Uber', 'Book a cab', 'Cab')
+    desk.web_review(session_id, 'Uber', '8 PM', 1, 300, 'Indiranagar', 'HSR Layout')
+    for phase, message in [('review', 'Saathi’s browser'), ('confirmed', 'partner website')]:
+        if phase == 'confirmed':
+            desk.web_booked(session_id, 'Uber', 'UB-123456')
+        desk.add_turn(session_id, 'customer', 'Please cancel it')
+        with pytest.raises(Refused, match=message):
+            desk.cancel_booking(session_id)
+        with pytest.raises(Refused, match=message):
+            desk.propose_booking(session_id, 'Tomorrow, 9–10 AM')
+        desk.add_turn(session_id, 'customer', 'Yes')
+        with pytest.raises(Refused, match=message):
+            desk.confirm_booking(session_id, 'desk-token')
+        assert desk.session(session_id)['phase'] == phase
+    [booking] = desk.bookings()
+    assert (booking['status'], booking['version'], booking['slot']) == ('Booked', 1, '8 PM')
+    [notice] = booking['notices']
+    assert 'UB-123456' in notice['text'] and 'Manage this booking on the partner website' in notice['text']
+
+
 @pytest.mark.parametrize('words', ['No, not now. Do not book it.', "Don't book it", 'Rehne do, abhi nahi', 'Vendam, ippo venaam', 'Forget it'])
 def test_declining_a_draft_in_everyday_words_cancels_it(desk: Desk, words: str):
     session_id = drafted(desk)

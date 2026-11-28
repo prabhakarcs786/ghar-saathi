@@ -1,6 +1,6 @@
 # GharSaathi Voice Studio
 
-A multilingual voice booking agent for households in Bengaluru and Delhi NCR: home services (plumbing, electrical, AC service, cleaning), restaurant tables, and travel (cab, train, bus, flight). The customer studio and coordinator dashboard share a simulated workflow in one browser tab. The [backend](#backend) enforces the booking rules on the server and talks to Gemini Live. The Voice Studio's **Gemini Live** mode and the Operations dashboard use it when it is running. All partners are demo stand-ins: no real dispatch, reservation, payment or ticket happens.
+A multilingual voice booking agent for households in Bengaluru and Delhi NCR: home services (plumbing, electrical, AC service, cleaning), restaurant tables, and travel (cab, train, bus, flight). Voice Studio offers a local demo and live website bookings on supported partners using your own Chrome tab. The backend runs the website agent, connects voice calls to Gemini Live and supplies the Operations dashboard.
 
 ## Run locally
 
@@ -52,8 +52,6 @@ A **One conversation** section then shows the three verticals and their approval
 
 `npm test` checks booking transitions and the localized presets. `npm run build` type-checks and creates the production bundle. For browser tests, run `npx playwright install chromium` once, then `npm run test:ui`. They exercise the overview, customer and coordinator flows and inspect rendered WebGL pixels on desktop and mobile. Screenshots are written to the ignored `test-results` directory.
 
-Customer authentication and real partner integrations are still to come.
-
 ## Backend
 
 `backend/` is a FastAPI service (Python 3.12 or newer, managed with [uv](https://docs.astral.sh/uv/)). It runs every agent tool on the server against SQLite, so the rules hold no matter what the model says:
@@ -70,33 +68,19 @@ Customer authentication and real partner integrations are still to come.
 
 ### Saathi's browser
 
-For partners without an API, Saathi books on the partner's website itself, and you watch it happen in **Saathi's browser**, a live browser window in Voice Studio. It is driven by your voice. **Talk to Saathi** (or **Ask Saathi** with a typed task) always starts a Gemini Live call, from any voice mode. Ask for a table, cab or bus ("Malgudi Mess mein kal raat 8 baje 4 logon ka table book karo"). Saathi asks which partner to use and calls `book_on_website`. [`app/browser_agent.py`](backend/app/browser_agent.py) then opens the site and works through it with Gemini Computer Use (`gemini-3.5-flash-lite` first; change it with `GHARSAATHI_AGENT_MODELS`). The conversation goes both ways while it works:
+Voice Studio can open Uber, Ola, District, Zomato, Swiggy Dineout or redBus in the Chrome profile you use for Studio. The backend uses Gemini Computer Use to inspect the current page, choose actions and ask for your input. A real partner booking uses your account and the partner’s prices and availability.
 
-- **It asks you.** When there is a real choice (which slot, bus or car type), the agent asks. Saathi puts the question to you on the call, and your spoken answer goes back to the agent (`tell_website`).
-- **You steer it.** Say a new instruction at any time ("take the 9 PM one", "cheapest AC bus"). Saathi passes it on, and the agent follows it from its next step.
-- **It tells you.** Saathi says in a few words what it is doing, at most every 20 seconds, and reads the filled-in booking back. It books only after your spoken yes.
+1. Install GharSaathi helper **1.3.1 or newer** for accurate clicks in Chrome’s split view. Download the ZIP in **Saathi’s browser**, unzip it and select the folder containing `manifest.json` using **Load unpacked** in `chrome://extensions` with Developer mode enabled. For an existing install, replace its files, reload the extension and refresh Studio. When running from source you can load the repository’s `extension/` folder directly.
+2. In Voice Studio, choose **Find a cab** or **Reserve a table**, select the partner, type the trip or table details and press **Start booking**. This path works without microphone access. For voice, use **Call Saathi**, describe the booking and name the partner. On the call you can answer a choice or change an instruction as Saathi works.
+3. Watch the partner website beside Studio. Chrome 155 and newer support native split view. When Chrome cannot create the split, Studio shows a live preview from the partner tab. [Chrome split view](https://developer.chrome.com/blog/split-view-api-extensions)
+4. Use **Take control** to edit the booking. Saathi also hands over sign-in and payment. Once Studio says **You have control**, enter the details on the website itself. The helper detaches the debugger, pauses screenshots and keeps the same tab. During a voice call Studio also mutes the microphone for this step.
+5. After a payment redirect, return to the original partner page in that tab and press **Resume Saathi** in Studio. Saathi reads the current page before continuing. An unfinished private step keeps the tab in your hands. Stopping during a private step leaves the tab open.
 
-These rules are enforced in code, not only in the prompt:
+Saathi asks for approval before submitting a booking itself. It displays a verified booking reference when it can read one on the partner’s page. A spoken website booking with a verified reference also appears in the backend ledger. WhatsApp notices in the desk are simulated. A site can require manual interaction or refuse automation.
 
-- **Your own sign-in:** the model is never allowed to type into phone, OTP or password fields. You type your number and OTP into the window. The server enters them and masks them in every screenshot. They never reach Gemini Computer Use or Gemini Live.
-- **Approval before the final click:** a click on Confirm, Place order or Pay is refused until you approve a one-line summary, and one approval allows one click. On a call, `answer_website` is refused until the server's transcript holds your own clear yes, so Saathi can't approve for you.
-- **Stays on the site:** navigation off the partner website is blocked.
-- **Saved sign-in:** the sign-in is kept per browser (a random device id) so the next run skips the OTP; **Forget my sign-in** removes it.
-- **Same ledger:** a website booking from a call lands in the bookings ledger with the partner's reference, plus a WhatsApp notice.
+The Saathi Dineout demo has its own test login and demo SMS and can run without the helper. Its Chromium session runs on the server. The other local desk presets also use demo partners.
 
-[`app/dineout.py`](backend/app/dineout.py) is **Saathi Dineout (demo)**, a stand-in restaurant website at `/partner/dineout/` with its own phone and OTP login. Its demo SMS is shown in the window.
-
-**Real partners: Zomato, Swiggy Dineout, Uber, Ola and redBus.** In Voice Studio, press **Call Saathi** and describe the trip or table. Name the partner in the same request or choose it conversationally. No tile or second start button is required. The partner runs in one background tab in Studio's existing Chrome window. Studio stays active for the live view, voice questions, and approval. Stop, hang up, or close Studio to release the tab. **Take over and stop Saathi** instead detaches the agent and switches to that same tab for manual sign-in or payment.
-
-Real partners require the **GharSaathi helper**, a small Chrome extension in [`extension/`](extension/). Version 1.2.1 can focus a visible restaurant search field even if a site's search button opens it without moving focus. Version 1.2.0 still connects, but lacks this recovery. To upgrade an unpacked helper, replace its files with the new download, click **Reload** for GharSaathi in `chrome://extensions`, then refresh Studio. The demo site needs no helper. One-time setup:
-1. Download it from the link in Saathi's browser (`/api/helper.zip`) and unzip it.
-2. In Chrome, open `chrome://extensions`, turn on Developer mode and choose **Load unpacked**.
-
-After installing, reload Studio. For an existing unpacked install, replace the old folder contents, click **Reload** on that extension in `chrome://extensions`, and reload Studio. A deployment alone cannot update an unpacked extension. Studio will not use the older window-opening helper or fall back to a headed browser. Chrome still shows its debugging notice while the helper works. The server sends only fixed partner operations through the Studio page ([`app/helper.py`](backend/app/helper.py)); a partner can still refuse automation. `GHARSAATHI_AGENT_REAL_SITES=1` enables the separate developer-only headed path for direct agent testing, not for Voice Studio.
-
-Automating a consumer website may break its terms of use. Use your own account, one booking at a time. `GHARSAATHI_AGENT_OWN_SITE` adds any other site for the local mode.
-
-The agent tools are not exposed over HTTP. Only the Gemini Live bridge calls them, inside the server. The HTTP API offers read-only views (`/api/sessions`, `/api/bookings`, `/api/approvals`, `/api/events`) and coordinator decisions (`POST /api/approvals/{id}`), which need the `X-Coordinator-Key` header.
+The typed agent uses `/api/agent`. Voice bookings use `/api/live`. Both route real-partner actions through the helper and require a configured website model. Set `GHARSAATHI_AGENT_MODELS` to choose website models. The backend’s read-only HTTP endpoints include `/api/sessions`, `/api/bookings`, `/api/approvals` and `/api/events`. Coordinator decisions require the `X-Coordinator-Key` header.
 
 ### Gemini Live bridge
 

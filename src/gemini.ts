@@ -1,6 +1,6 @@
 import { detectLanguage, findCorrection, type Area, type Caption, type Language, type Phase, type Session } from './demo'
 import { deviceId, type AgentEvent, type AskKind } from './agent'
-import { helperReady, onHelperClosed, relay, stopHelperTab } from './helper'
+import { helperProtocol, helperReady, onHelperClosed, onHelperPrivate, relay, stopHelperTab } from './helper'
 
 // Server-side session as returned by the GharSaathi backend.
 export interface BackendSession {
@@ -47,23 +47,57 @@ export interface LiveHandlers {
   onClose: () => void
   onAgent: (event: AgentEvent) => void
 }
-export interface LiveCall { say: (text: string) => void; stop: () => void; agentAnswer: (kind: AskKind, value: string) => void; agentStop: () => void }
+export interface LiveCall { say: (text: string) => void; stop: () => void; agentAnswer: (kind: AskKind, value: string) => void; agentPause: () => void; agentStop: () => void }
 
 const INPUT_RATE = 16000, OUTPUT_RATE = 24000, BATCH = 1600, STALL_MS = 12000, END_OF_SPEECH_MS = 700
 const tapSource = `class Tap extends AudioWorkletProcessor { process(inputs) { const channel = inputs[0][0]; if (channel) this.port.postMessage(channel.slice(0)); return true } } registerProcessor('gs-tap', Tap)`
 
-// Must be called from a user gesture: it opens the microphone and starts audio playback.
-export async function call(language: Language, area: Area, handlers: LiveHandlers): Promise<LiveCall> {
+async function openAudio(signal: AbortSignal) {
+  signal.throwIfAborted()
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } })
-  const input = new AudioContext()
-  const output = new AudioContext({ sampleRate: OUTPUT_RATE })
-  const socket = new WebSocket(socketUrl())
+  let input: AudioContext | undefined, output: AudioContext | undefined
+  function close() {
+    stream.getTracks().forEach(track => track.stop())
+    for (const context of [input, output]) {
+      if (context && context.state !== 'closed') void context.close().catch(() => {})
+    }
+  }
+  signal.addEventListener('abort', close, { once: true })
+  try {
+    signal.throwIfAborted()
+    input = new AudioContext()
+    output = new AudioContext({ sampleRate: OUTPUT_RATE })
+    const moduleUrl = URL.createObjectURL(new Blob([tapSource], { type: 'text/javascript' }))
+    try { await input.audioWorklet.addModule(moduleUrl) } finally { URL.revokeObjectURL(moduleUrl) }
+    signal.throwIfAborted()
+    const tap = new AudioWorkletNode(input, 'gs-tap')
+    const mute = input.createGain()
+    mute.gain.value = 0
+    input.createMediaStreamSource(stream).connect(tap).connect(mute).connect(input.destination)
+    return { stream, input, output, tap, close }
+  } catch (error) { close(); throw error }
+  finally { signal.removeEventListener('abort', close) }
+}
+
+// Open the socket after audio is ready so a server event always has an initialized call.
+export async function call(language: Language, area: Area, handlers: LiveHandlers, signal: AbortSignal): Promise<LiveCall> {
+  const { stream, input, output, tap, close } = await openAudio(signal)
+  let socket: WebSocket
+  try {
+    signal.throwIfAborted()
+    socket = new WebSocket(socketUrl())
+  } catch (error) { close(); throw error }
   socket.binaryType = 'arraybuffer'
   const root = document.documentElement
   let ended = false, ready = false, stall = 0, floor = 0, loud = 0, heardSpeech = false, reported = 0, playAt = 0
   const playing = new Set<AudioBufferSourceNode>()
   let partnerActive = false
-  let handedOver = false
+  let privateStep = false
+  const muteForHandoff = (muted: boolean) => {
+    privateStep = muted
+    for (const track of stream.getAudioTracks()) track.enabled = !muted
+    if (muted) { clearTimeout(stall); root.style.setProperty('--mic-level', '0') }
+  }
   const stopPartner = () => {
     if (partnerActive) stopHelperTab()
     partnerActive = false
@@ -72,25 +106,31 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
   const stop = () => {
     if (ended) return
     ended = true
-    onHelperClosed(null)
+    unsubscribeClosed()
+    unsubscribePrivate()
+    signal.removeEventListener('abort', stop)
     stopPartner()
     clearTimeout(stall)
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'stop' }))
     socket.close()
-    stream.getTracks().forEach(track => track.stop())
-    void input.close(); void output.close()
+    close()
     root.style.setProperty('--mic-level', '0')
     handlers.onClose()
   }
   const watch = () => { clearTimeout(stall); stall = window.setTimeout(() => { if (!ended) handlers.onStall() }, STALL_MS) }
   const heardBack = () => clearTimeout(stall)
   const send = (data: string | ArrayBuffer) => { if (socket.readyState === WebSocket.OPEN) socket.send(data) }
-  onHelperClosed(takeover => {
+  const unsubscribeClosed = onHelperClosed(() => {
     if (!partnerActive) return
-    handedOver = takeover
     partnerActive = false
     send(JSON.stringify({ type: 'agent_stop' }))
   })
+  const unsubscribePrivate = onHelperPrivate(() => {
+    if (!partnerActive) return
+    muteForHandoff(true)
+    send(JSON.stringify({ type: 'agent_pause' }))
+  })
+  signal.addEventListener('abort', stop, { once: true })
 
   const flush = () => { for (const source of playing) { try { source.stop() } catch { /* Already stopped. */ } } playing.clear(); playAt = 0; handlers.onSpeaking(false) }
   const play = (bytes: ArrayBuffer) => {
@@ -110,7 +150,7 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
     handlers.onSpeaking(true)
   }
 
-  socket.onopen = () => socket.send(JSON.stringify({ language, area, device: deviceId(), helper: helperReady() ? 'background-tab-v1' : false }))
+  socket.onopen = () => socket.send(JSON.stringify({ language, area, device: deviceId(), helper: helperReady() ? helperProtocol : false }))
   socket.onerror = () => { if (!ended) { handlers.onError(ready ? 'The connection to Saathi was lost.' : 'Could not reach the GharSaathi backend. Start it with uvicorn on port 8010, then try again.'); stop() } }
   socket.onclose = () => { if (!ended) stop() }
   socket.onmessage = message => {
@@ -124,14 +164,20 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
       case 'tool': heardBack(); break
       case 'agent': {
         const update = event.event as AgentEvent
-        if (update.type === 'opening') { partnerActive = !!update.helper; handedOver = false }
-        if (handedOver && (update.type === 'done' || update.type === 'error')) handlers.onAgent({ type: 'done', summary: 'You took over the partner tab. Saathi has stopped.' })
-        else handlers.onAgent(update)
+        if (update.type === 'opening') partnerActive = !!update.helper
+        if (partnerActive && update.type === 'ask' && update.kind === 'takeover') muteForHandoff(true)
+        if (privateStep && update.type === 'status' && update.owner === 'agent') muteForHandoff(false)
+        handlers.onAgent(update)
+        if (privateStep && (update.type === 'done' || update.type === 'error')) stop()
         break
       }
       case 'browser':
         if (event.op !== 'release' && !partnerActive) send(JSON.stringify({ type: 'browser_result', id: event.id, ok: false, result: { closed: true }, error: 'The partner session has ended.' }))
-        else { if (event.op === 'release') partnerActive = false; relay(event, reply => send(JSON.stringify(reply))) }
+        else {
+          if (event.op === 'pause') muteForHandoff(true)
+          if (event.op === 'release') partnerActive = false
+          relay(event, reply => send(JSON.stringify(reply)))
+        }
         break
       case 'interrupted': flush(); break
       case 'error': handlers.onError(event.message); stop(); break
@@ -139,17 +185,13 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
   }
 
   // Microphone: downsample to 16 kHz 16-bit PCM in 100 ms frames.
-  await input.audioWorklet.addModule(URL.createObjectURL(new Blob([tapSource], { type: 'text/javascript' })))
-  const tap = new AudioWorkletNode(input, 'gs-tap')
-  const mute = input.createGain()
-  mute.gain.value = 0
-  input.createMediaStreamSource(stream).connect(tap).connect(mute).connect(input.destination)
   const ratio = input.sampleRate / INPUT_RATE
   let carry = new Float32Array(0)
   const batch = new Int16Array(BATCH)
   let filled = 0
   tap.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
     if (ended) return
+    if (privateStep) { filled = 0; carry = new Float32Array(0); heardSpeech = false; return }
     let energy = 0
     for (const sample of data) energy += sample * sample
     const level = Math.min(1, Math.sqrt(energy / data.length) * 6)
@@ -179,6 +221,7 @@ export async function call(language: Language, area: Area, handlers: LiveHandler
     stop,
     // Typed on screen and handed straight to the website; the server never passes it to Gemini.
     agentAnswer: (kind, value) => send(JSON.stringify({ type: 'agent_answer', kind, value: value.slice(0, 200) })),
+    agentPause: () => send(JSON.stringify({ type: 'agent_pause' })),
     agentStop: () => { send(JSON.stringify({ type: 'agent_stop' })); stopPartner() },
   }
 }

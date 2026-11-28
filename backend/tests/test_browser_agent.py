@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from google.genai import errors, types
 
 from app import dineout
-from app.browser_agent import HEIGHT, REAL, WIDTH, Agents, Run, Site, Stopped, sites_from_env
+from app.browser_agent import HEIGHT, REAL, WIDTH, Agents, HandoffRequested, Run, Site, Stopped, sites_from_env
 from app.desk import Desk
 from app.live import Lines
 from app.main import create_app
@@ -113,6 +113,16 @@ def test_navigation_stays_on_the_partner_site():
     assert own.allows('https://www.example.com/x') and own.allows('https://example.com/') and not own.allows('https://example.com.evil.io/')
 
 
+def test_real_website_requests_require_the_resumable_helper_even_on_a_local_server(monkeypatch):
+    monkeypatch.setenv('GHARSAATHI_AGENT_REAL_SITES', '1')
+    with TestClient(create_app(desk=Desk(':memory:'))) as client:
+        for helper in (False, True, 'background-tab-v1'):
+            with client.websocket_connect('/api/agent', headers={'Origin': 'http://testserver'}) as ws:
+                ws.send_json({'device': 'device-unavailable-001', 'task': 'Book a cab', 'site': 'uber', 'helper': helper})
+                event = ws.receive_json()
+                assert event['type'] == 'error' and 'Uber needs the GharSaathi helper' in event['message']
+
+
 class FakeSocket:
     def __init__(self, answers: list[dict]):
         self.sent: list[dict] = []
@@ -167,8 +177,8 @@ def test_extension_moves_from_the_search_launcher_to_an_actual_result(tmp_path):
     from playwright.async_api import async_playwright
     from app.helper import Bridge
 
-    fixture = '''<button style="position:absolute;left:600px;top:15px;width:200px;height:40px" onclick="searchBox.hidden=!searchBox.hidden">Search for restaurant and food</button>
-    <input id="searchBox" style="position:absolute;left:200px;top:100px" placeholder="Search restaurants" hidden oninput="document.querySelector('output').textContent=this.value==='Ram Dhaba'?'Ram Dhaba, Gurugram':''"><output></output>'''
+    fixture = '''<button style="position:absolute;left:20%;top:15px;width:150px;height:40px" onclick="searchBox.hidden=!searchBox.hidden">Search for restaurant and food</button>
+    <input id="searchBox" style="position:absolute;left:10%;top:100px" placeholder="Search restaurants" hidden oninput="document.querySelector('output').textContent=this.value==='Ram Dhaba'?'Ram Dhaba, Gurugram':''"><output></output>'''
     async def scenario():
         extension = Path(__file__).resolve().parents[2] / 'extension'
         async with async_playwright() as playwright:
@@ -176,6 +186,7 @@ def test_extension_moves_from_the_search_launcher_to_an_actual_result(tmp_path):
                 args=[f'--load-extension={extension}', f'--disable-extensions-except={extension}', '--host-resolver-rules=MAP *.swiggy.com ~NOTFOUND'])
             try:
                 await context.route('http://127.0.0.1:5173/**', lambda route: route.fulfill(content_type='text/html', body='<title>Fixture Studio</title>'))
+                await context.route('https://www.swiggy.com/dineout', lambda route: route.fulfill(content_type='text/html', body=fixture))
                 studio = context.pages[0]
                 await studio.goto('http://127.0.0.1:5173/')
                 worker = context.service_workers[0] if context.service_workers else await context.wait_for_event('serviceworker')
@@ -192,29 +203,71 @@ def test_extension_moves_from_the_search_launcher_to_an_actual_result(tmp_path):
                 bridge = Bridge(relay)
                 async with asyncio.timeout(35), bridge.page(REAL['swiggy'], 'Gurugram') as remote:
                     partner = next(page for page in context.pages if page != studio)
-                    await partner.route('https://www.swiggy.com/dineout', lambda route: route.fulfill(content_type='text/html', body=fixture))
                     await partner.goto('https://www.swiggy.com/dineout')
                     assert await partner.get_by_text('Search for restaurant and food').is_visible()
                     socket = FakeSocket([])
                     run = Run(None, socket.send_json, REAL['swiggy'], 'Find Ram Dhaba', remote)
-                    point = {'x': 630, 'y': 45}
+                    point = await partner.locator('button').evaluate('''button => {
+                        const r = button.getBoundingClientRect();
+                        return {x: (r.x + r.width / 2) * 1000 / visualViewport.width, y: (r.y + r.height / 2) * 1000 / visualViewport.height};
+                    }''')
                     assert await run.act('click', point.copy()) == {}
                     assert await run.act('type', {**point, 'text': 'Ram Dhaba'}) == {}
                     assert await partner.locator('output').inner_text() == 'Ram Dhaba, Gurugram'
                     assert [ev['action'] for ev in socket.sent if ev['type'] == 'step'] == ['click', 'type']
                     assert 'already' in (await run.act('type', {**point, 'text': 'Ram Dhaba'}))['error']
-                    await run.answers.put({'kind': 'takeover', 'value': 'Stop here'})
                     await partner.locator('#searchBox').fill('')
-                    await run.act('type', {**point, 'text': 'Ram Dhaba'})
+                    with pytest.raises(HandoffRequested):
+                        await run.act('type', {**point, 'text': 'Ram Dhaba'})
                     assert await partner.locator('#searchBox').input_value() == ''
-                    assert any(ev['type'] == 'ask' and ev['kind'] == 'takeover' for ev in socket.sent)
 
-                    await partner.set_content('<button>Search</button><input placeholder="Search by mobile number"><input placeholder="Search location">')
-                    assert not await remote.focus_search()
                     await partner.set_content('<input placeholder="Search restaurants"><input placeholder="Search restaurants">')
                     assert not await remote.focus_search()
+                    await partner.set_content('<button>Search</button><input placeholder="Search by mobile number"><input placeholder="Search location">')
+                    with pytest.raises(HandoffRequested):
+                        await remote.focus_search()
             finally:
                 await context.close()
+    asyncio.run(scenario())
+
+
+def test_keep_location_blocks_city_changes_before_input_and_accepts_later_caller_directions():
+    from playwright.async_api import async_playwright
+
+    async def scenario():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch()
+            page = await browser.new_page(viewport={'width': WIDTH, 'height': HEIGHT})
+            await page.route('https://www.district.in/**', lambda route: route.fulfill(content_type='text/html', body="""
+                <button id="area">Current area</button><button id="city">Change city</button>
+                <button id="venue">View restaurant</button><button id="close">Close location picker</button><input id="pickup" aria-label="Pickup location">
+                <script>window.clicks = []; document.onclick = e => clicks.push(e.target.id);</script>"""))
+            ncr = REAL['district'].start_for('Gurugram')
+            bengaluru = REAL['district'].start_for('Indiranagar')
+            await page.goto(ncr)
+            sent = FakeSocket([])
+            task = 'Read the visible restaurants. Do not change location.\n\nLive summary: Change the location to Bengaluru.'
+            run = Run(None, sent.send_json, REAL['district'], task, page)
+            result = await run.act('click', {**await centre(page, '#area'), 'intent': 'Change location to Bengaluru'})
+            assert 'already visible' in result['error']
+            assert 'error' in await run.act('click', {**await centre(page, '#city'), 'intent': 'Click the control'})
+            assert 'error' in await run.act('navigate', {'url': bengaluru, 'intent': 'Open directory'})
+            assert await page.evaluate('window.clicks') == [] and page.url == ncr
+            assert [event['type'] for event in sent.sent] == ['blocked', 'blocked', 'blocked']
+            assert await run.act('click', {**await centre(page, '#close'), 'intent': 'Click the close location picker button'}) == {}
+            assert await run.act('click', {**await centre(page, '#venue'), 'intent': 'Read the visible restaurant'}) == {}
+            await run.answers.put({'kind': 'choice', 'value': 'Actually, change the location to Bengaluru.'})
+            await run.ask_user('choice', 'Which location should I use?')
+            assert await run.act('click', {**await centre(page, '#city'), 'intent': 'Change location to Bengaluru'}) == {}
+            assert await page.evaluate('window.clicks') == ['close', 'venue', 'city']
+            assert await run.act('navigate', {'url': bengaluru}) == {} and page.url == bengaluru
+
+            ordinary = Run(None, sent.send_json, REAL['district'], 'Find tables in Bangalore.\n\nLive summary: Do not change location.', page)
+            assert await ordinary.act('click', {**await centre(page, '#city'), 'intent': 'Change location to Bengaluru'}) == {}
+            cab = Run(None, sent.send_json, REAL['uber'], 'Keep the current city. Book a cab from MG Road.', page)
+            assert await cab.act('type', {**await centre(page, '#pickup'), 'intent': 'Set location for pickup', 'text': 'MG Road'}) == {}
+            assert await page.locator('#pickup').input_value() == 'MG Road'
+            await browser.close()
     asyncio.run(scenario())
 
 
@@ -406,7 +459,15 @@ def test_real_partners_are_listed_but_open_only_where_enabled_and_their_final_bu
     monkeypatch.delenv('GHARSAATHI_AGENT_REAL_SITES', raising=False)
     cloud = Agents(sites_from_env('8010'), ['m'], Lines(1, 1), tmp_path)
     listed = {item['key']: item for item in cloud.catalogue()}
-    assert set(listed) == {'dineout', 'zomato', 'swiggy', 'uber', 'ola', 'redbus'}
+    assert set(listed) == {'dineout', 'district', 'zomato', 'swiggy', 'uber', 'ola', 'redbus'}
+    assert next(iter(listed)) == 'district' and listed['district']['real']
+    district = REAL['district']
+    assert district.start_for('Gurugram') == 'https://www.district.in/dining/ncr/restaurants'
+    assert district.start_for('Indiranagar') == 'https://www.district.in/dining/bangalore/restaurants'
+    assert district.allows('https://www.district.in/dining/ncr/venue') and not district.allows('https://district.in.example.org/')
+    from app.live import WEB_TOOLS
+    booking_tool = next(tool for tool in WEB_TOOLS if tool['name'] == 'book_on_website')
+    assert set(booking_tool['parameters']['properties']['partner']['enum']) == set(listed)
     assert listed['dineout']['available'] and not listed['zomato']['available'] and listed['uber']['kind'] == 'cab' and listed['redbus']['host'] == 'redbus.in'
     monkeypatch.setenv('GHARSAATHI_AGENT_REAL_SITES', '1')
     own = Agents(sites_from_env('8010'), ['m'], Lines(1, 1), tmp_path)
@@ -417,11 +478,106 @@ def test_real_partners_are_listed_but_open_only_where_enabled_and_their_final_bu
     final = re.compile(REAL['uber'].final, re.I)
     assert final.search('Request UberGo') and final.search('Proceed to pay') and final.search('Book seats') and not final.search('Where to?')
     run = Run(None, None, REAL['redbus'], 't', SimpleNamespace())  # type: ignore[arg-type]
-    assert run.reference('Your ticket number is TT8K2391.', '') == 'TT8K2391'
+    assert run.reference('Your ticket number is TT8K2391.', '') is None
+    assert run.reference('Done.', 'Booking confirmed\nTicket number: TT8K2391') == 'TT8K2391'
+    assert run.reference('Done.', 'Your bookings\nBooking confirmed\nTicket number: TT8K2391') is None
+    assert run.reference('Done.', 'Booking confirmed\nBooking ID: A12345\nBooking ID: B54321') is None
+    assert run.reference('Done.', 'Ticket number: TT8K2391') is None
+    run.opening_references.add('TT8K2391')
+    assert run.reference('Done.', 'Booking confirmed\nTicket number: TT8K2391') is None
+    assert run.reference('Booked!', 'Ticket number: TT8K2391\nPayment pending') is None
     assert run.reference('Booked, see the app.', 'APP10 code') is None, 'a real booking ID comes only from the confirmation the model read'
 
 
 # ---------- voice: Saathi starts the browser agent from a Gemini Live call ----------
+
+@pytest.mark.parametrize('source', ['typed', 'spoken', 'no transcript'])
+def test_browser_receives_original_live_request_before_its_first_decision(source, monkeypatch):
+    from app import browser_agent
+    from app.live import Call
+    from test_live import FakeLive, calls
+
+    original = 'On District, inspect a restaurant and report its name. Stop before reserving a table or entering payment.'
+    summary = 'Find a restaurant on District.'
+    book = calls(('book_on_website', {'partner': 'district', 'task': summary}))
+
+    class Live(FakeLive):
+        async def receive(self):
+            # The model can propose its tool before Live delivers the audio transcript.
+            yield book(self)
+            if source == 'spoken':
+                await asyncio.sleep(0.01)
+                yield types.LiveServerMessage(server_content=types.LiveServerContent(input_transcription=types.Transcription(text=original[:44])))
+                await asyncio.sleep(0.01)
+                yield types.LiveServerMessage(server_content=types.LiveServerContent(input_transcription=types.Transcription(text=original[44:], finished=True)))
+            await asyncio.Event().wait()
+
+    async def scenario():
+        desk, live, ws = Desk(':memory:'), Live([]), FakeSocket([])
+        session = desk.start_session('English', 'Indiranagar')['id']
+        call = Call(ws, desk, live, session, 'English', 'Indiranagar', agents=object(), helper=True)
+        if source != 'no transcript':
+            call.heard = 'An unrelated old conversation about my home repair.'
+            await call.commit_customer()
+        else:
+            monkeypatch.setattr('app.live.TRANSCRIPT_GRACE_S', 0.02)
+        if source == 'typed':
+            messages = iter([{'type': 'websocket.receive', 'text': json.dumps({'type': 'text', 'text': original})},
+                             {'type': 'websocket.disconnect'}])
+            async def receive():
+                return next(messages)
+            ws.receive = receive
+            await call.upstream()
+
+        executed, ready = [], asyncio.Event()
+        async def execute(agents, site, device, task, emit, control, area, bridge):
+            executed.append(task)
+            for kind in ('opening', 'started'):
+                await emit({'type': kind, 'task': task})
+            ready.set()
+        monkeypatch.setattr(browser_agent, 'execute', execute)
+        downstream = asyncio.create_task(call.downstream())
+        try:
+            await asyncio.wait_for(ready.wait(), 1)
+            displayed = summary if source == 'no transcript' else original
+            assert displayed in executed[0] and summary in executed[0] and 'home repair' not in executed[0]
+            events = [e['event'] for e in ws.sent if e['type'] == 'agent']
+            assert [e['task'] for e in events] == [displayed, displayed]
+            assert desk.session(session)['issue'] == displayed
+            call.web.private = True
+            assert 'error' in await call.tell_website('My OTP is 127885')
+            call.heard = 'My OTP is 127885'
+            await call.on_web({'type': 'done', 'stopped': True, 'summary': 'Stopped.'})
+            assert 'error' in await call.book_on_website('district', summary)
+            assert len(executed) == 1 and not call.request_words
+        finally:
+            downstream.cancel()
+            await asyncio.gather(downstream, *call.tasks, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+def test_partner_selection_retains_the_request_and_recent_nonsensitive_clarifications():
+    from app.live import Call, REQUEST_TURNS
+    from test_live import FakeLive
+
+    async def scenario():
+        desk = Desk(':memory:')
+        session = desk.start_session('English', 'Indiranagar')['id']
+        agents = SimpleNamespace(catalogue=lambda _: [])
+        call = Call(FakeSocket([]), desk, FakeLive([]), session, 'English', 'Indiranagar', agents=agents)
+        call.heard = 'Find a table in Indiranagar. Only show available slots.'
+        await call.commit_customer()
+        await call.offer_partners('table')
+        for i in range(REQUEST_TURNS + 2):
+            call.heard = f'Look after {i + 1} PM instead.'
+            await call.commit_customer()
+        call.heard = 'Use District. My OTP is 123456.'
+        await call.commit_customer()
+        assert len(call.request_words) == REQUEST_TURNS
+        assert call.request_words[0].endswith('Only show available slots.')
+        assert 'Use District.' in call.request_words[-1] and '123456' not in ''.join(call.request_words)
+    asyncio.run(scenario())
+
 
 def test_saathi_books_a_table_on_the_website_from_a_voice_call_only_after_the_customers_spoken_yes(tmp_path: Path, monkeypatch):
     from app.desk import Desk
@@ -513,7 +669,7 @@ def test_saathi_books_a_table_on_the_website_from_a_voice_call_only_after_the_cu
     offered = {item['key']: item for item in tools[0][1]['partners']}
     assert tools[0][0] == 'offer_partners' and 'helper' in offered['zomato']['name'] and offered['dineout']['name'] == 'Saathi Dineout (demo)'
     choose = next(e['event'] for e in events if e['type'] == 'agent' and e['event']['type'] == 'choose')
-    assert choose['kind'] == 'table' and {p['key'] for p in choose['partners']} == {'dineout', 'zomato', 'swiggy'}
+    assert choose['kind'] == 'table' and [p['key'] for p in choose['partners']] == ['district', 'zomato', 'swiggy', 'dineout']
     assert 'needs the GharSaathi helper' in tools[1][1]['error'], 'a real partner the server cannot open is refused, so Saathi offers another'
     tools = tools[2:]
     assert tools[0][0] == 'book_on_website' and tools[0][1]['started'] is True
@@ -528,6 +684,7 @@ def test_saathi_books_a_table_on_the_website_from_a_voice_call_only_after_the_cu
     assert (booking['service'], booking['provider'], booking['slot'], booking['status']) == ('Restaurant table', 'Malgudi Mess', 'Today, 8:30 PM', 'Booked')
     assert inner[-1]['reference'] in booking['details'] and 'Table for 4' in booking['details']
     assert inner[-1]['reference'] in booking['notices'][0]['text']
+    assert 'Malgudi Mess mein aaj raat 8:30 baje 4 logon ka table book karo' in gemini.inputs[0]['parts'][0]['text']
 
 
 # ---------- the GharSaathi helper: the same loop in the customer's own Chrome, over the Studio page ----------
@@ -535,10 +692,11 @@ def test_saathi_books_a_table_on_the_website_from_a_voice_call_only_after_the_cu
 class FakeHelper:
     """Plays the Chrome extension: carries out only the helper's fixed operations, on a real page."""
 
-    OPS = {'open', 'navigate', 'back', 'forward', 'settle', 'release', 'shot', 'click', 'move', 'wheel', 'type', 'key', 'probe', 'text', 'focused', 'count', 'fill'}
+    OPS = {'open', 'navigate', 'back', 'forward', 'settle', 'release', 'shot', 'click', 'move', 'wheel', 'type', 'key', 'probe', 'text', 'focused', 'count', 'fill', 'pause', 'resume'}
 
     def __init__(self, page):
         self.page, self.ops, self.filled = page, [], []
+        self.private = False
 
     async def answer(self, command: dict) -> dict:
         from app.browser_agent import FIELDS, FOCUSED, PROBE
@@ -546,10 +704,22 @@ class FakeHelper:
         assert op in self.OPS, op
         self.ops.append(op)
         result: dict = {}
-        if op in ('open', 'navigate'):
+        if op == 'pause':
+            self.private = True
+        elif op == 'resume':
+            assert self.private
+            self.private = False
+        elif op == 'release':
+            pass
+        elif self.private:
+            pytest.fail(f'The agent attempted {op} while the customer owned the tab')
+        elif op in ('open', 'navigate'):
             await page.goto(args['url'])
+            result['split'] = True
         elif op == 'shot':
             result['data'] = base64.b64encode(await page.screenshot(type=args['format'])).decode()
+        elif op == 'settle':
+            await page.wait_for_load_state('networkidle')
         elif op == 'click':
             await page.mouse.click(args['x'], args['y'], button=args['button'], click_count=args['count'])
         elif op == 'move':
@@ -579,7 +749,9 @@ def test_a_real_partner_runs_in_the_customers_chrome_through_the_helper_with_onl
     from app.browser_agent import Control, execute
     from app.helper import Bridge
     port, agents, gemini = live_server
-    gemini.script = first_run_script()
+    # On a real partner the customer handles the full sign-in privately.
+    script = first_run_script()
+    gemini.script = [script[0], *script[6:]]
     base = f'http://127.0.0.1:{port}'
     partner = Site('partner', 'Partner (real)', f'{base}{demo.PREFIX}/', (f'127.0.0.1:{port}',), demo.PREFIX, real=True)
 
@@ -601,8 +773,16 @@ def test_a_real_partner_runs_in_the_customers_chrome_through_the_helper_with_onl
             async def emit(event: dict) -> None:
                 events.append(event)
                 if event['type'] == 'ask':
-                    # A real partner's OTP arrives on the customer's phone, not on screen.
-                    value = PHONE if event['kind'] == 'phone' else otp_from(demo.latest_sms(PHONE)) if event['kind'] == 'otp' else 'yes'
+                    if event['kind'] == 'takeover':
+                        assert helper.private
+                        await page.locator('#phone').fill(PHONE)
+                        await page.get_by_role('button', name='Send OTP').click()
+                        await page.locator('#otp').fill(otp_from(demo.latest_sms(PHONE)))
+                        await page.get_by_role('button', name='Verify and sign in').click()
+                        value = 'resume'
+                    else:
+                        assert event['kind'] == 'confirm'
+                        value = 'yes'
                     assert 'sms' not in event
                     await control.answers.put({'type': 'answer', 'kind': event['kind'], 'value': value})
             await execute(agents, partner, 'device-helper-0123456789', 'Book a table for 4 at Malgudi Mess tonight around 8:30', emit, control, 'Indiranagar', bridge)
@@ -611,13 +791,145 @@ def test_a_real_partner_runs_in_the_customers_chrome_through_the_helper_with_onl
 
     events, helper = asyncio.run(scenario())
     assert events[0]['type'] == 'opening' and events[0]['helper'] is True and events[1]['helper'] is True
+    assert events[1]['split'] is True and any(e.get('owner') == 'agent' for e in events)
     assert events[-1]['type'] == 'done' and re.search(r'SDO-\d+', events[-1]['summary']), [e for e in events if e['type'] != 'frame'][-3:]
     assert helper.ops[0] == 'open' and helper.ops[-1] == 'release' and {'probe', 'shot', 'click'} <= set(helper.ops)
-    assert helper.filled == ['phone', 'otp'] or 'fill' not in helper.ops, 'sign-in values go only into the sign-in fields'
+    assert helper.ops[helper.ops.index('pause') + 1] == 'resume' and not helper.filled
     assert any(e['type'] == 'blocked' and 'Confirm booking' in e['text'] for e in events), 'the final click still waits for approval in the customer\u2019s Chrome'
 
 
 # ---------- voice steers the website agent: its questions are asked on the call, the customer's words reach it ----------
+
+@pytest.mark.parametrize('pause_at', ['payment', 'review', 'thinking'])
+def test_private_handoff_replans_on_the_same_page_and_drops_stale_actions(pause_at):
+    from app.browser_agent import Control, PROBE, TEXT
+
+    async def scenario():
+        control, events, reads, inputs = Control(), [], [], []
+
+        class Page:
+            remote = True
+            url = 'https://m.uber.com/checkout'
+            resumed = False
+            attempts = 0
+            mouse = None  # No stale click may reach the page.
+
+            async def do(self, op):
+                assert control.private
+                reads.append(op)
+                if op == 'resume':
+                    self.attempts += 1
+                    if self.attempts == 1:
+                        raise RuntimeError('Return to Uber after finishing on the bank website.')
+                    self.url = 'https://m.uber.com/trip'
+                    self.resumed = True
+            async def screenshot(self, **_):
+                assert not control.private
+                reads.append('shot')
+                return b'new receipt' if self.resumed else b'booking options'
+            async def evaluate(self, script, *args):
+                assert not control.private
+                reads.append('probe' if script == PROBE else 'text')
+                if script == PROBE:
+                    return {'payment': True, 'final': True, 'credential': False, 'text': 'Pay now'}
+                assert script == TEXT
+                return 'Trip ID: UB-123456' if self.resumed else 'Review your Uber Go'
+
+        async def generate(model, contents, config):
+            inputs.append(contents[-1].parts)
+            if len(inputs) == 1:
+                if pause_at == 'thinking':
+                    control.request_pause()
+                    await asyncio.Event().wait()
+                parts = [step_call('ready_to_confirm', 'a', summary='Uber Go from A to B, ₹150', price=150),
+                         step_call('click', 'b', x=500, y=200), step_call('click', 'c', x=499, y=600)]
+            else:
+                assert inputs[-1][-1].inline_data.data == b'new receipt'
+                parts = said('Done. The booking reference is INVENTED123.')
+            return SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role='model', parts=parts))])
+
+        async def emit(event):
+            events.append(event)
+            if event.get('kind') == 'confirm':
+                if pause_at == 'review':
+                    control.request_pause()
+                control.answer({'kind': 'confirm', 'value': 'yes'})
+            if event.get('kind') == 'takeover':
+                assert control.private and reads[-1] in ('pause', 'resume')
+                control.answer({'kind': 'confirm', 'value': 'yes'})  # Late answer to old review.
+                control.answer({'kind': 'takeover', 'value': 'continue'})  # Cannot transfer ownership.
+                control.answer({'kind': 'takeover', 'value': 'resume'})
+
+        client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+        run = Run(SimpleNamespace(models=['test'], client=lambda: client), emit, REAL['uber'], 'Book Uber Go', Page(), control)
+        await asyncio.wait_for(run.run(), 2)
+        assert reads[reads.index('pause'):] == ['pause', 'resume', 'resume', 'text', 'shot', 'text']
+        assert [e['kind'] for e in events if e['type'] == 'ask'].count('takeover') == 2
+        assert sum(e.get('owner') == 'agent' for e in events) == 1
+        assert events[-1]['reference'] is None and 'INVENTED123' not in events[-1]['summary']
+        assert events[-1]['handed_back'] and not run.approved and control.answers.empty()
+    asyncio.run(scenario())
+
+
+def test_verified_human_checkout_records_only_the_returned_partner_reference():
+    from app.browser_agent import Control
+    from app.live import Call
+    from test_live import FakeLive
+
+    async def scenario():
+        desk, fake = Desk(':memory:'), FakeLive([])
+        session = desk.start_session('English', 'Indiranagar')['id']
+        desk.web_started(session, 'Uber', 'Book a cab', 'Cab')
+        call = Call(FakeSocket([]), desk, fake, session, 'English', 'Indiranagar', agents=object())
+        call.web, call.web_site, call.web_session = Control(), REAL['uber'], session
+        await call.on_web({'type': 'done', 'reference': 'UB-123456', 'handed_back': True, 'booking': {}})
+        [booking] = desk.bookings()
+        assert booking['provider'] == 'Uber' and 'UB-123456' in booking['details']
+        assert 'reference UB-123456' in fake.notes[-1] and 'WhatsApp' not in fake.notes[-1]
+    asyncio.run(scenario())
+
+
+def test_customer_can_finish_after_provider_failure_and_receipt_needs_no_new_model_call():
+    from app.browser_agent import Control, TEXT
+
+    async def scenario():
+        attempts, operations, events = [], [], []
+        control = Control()
+
+        class Page:
+            remote = True
+            url = 'https://m.uber.com/go/'
+
+            async def do(self, op):
+                operations.append(op)
+                if op == 'resume':
+                    self.url = 'https://m.uber.com/confirmation/UB-782953'
+
+            async def evaluate(self, script):
+                assert script == TEXT and not control.private
+                operations.append('text')
+                return 'Your ride is confirmed\nTrip ID: UB-782953' if 'resume' in operations else 'Choose a ride'
+
+            async def screenshot(self, **kwargs):
+                operations.append('shot')
+                return b'ride options'
+
+        async def generate(**kwargs):
+            attempts.append(kwargs['model'])
+            raise errors.ServerError(503, {})
+
+        async def emit(event):
+            events.append(event)
+            if event.get('kind') == 'takeover':
+                assert 'overloaded' in event['reason'] and control.private
+                control.answer({'kind': 'takeover', 'value': 'resume'})
+
+        client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+        run = Run(SimpleNamespace(models=['a', 'b', 'c'], client=lambda: client), emit, REAL['uber'], 'Book a ride', Page(), control)
+        await asyncio.wait_for(run.run(), 2)
+        assert attempts == ['a', 'b', 'c'] and operations == ['text', 'shot', 'pause', 'resume', 'text']
+        assert events[-1]['type'] == 'done' and events[-1]['reference'] == 'UB-782953'
+    asyncio.run(scenario())
 
 def test_the_customer_answers_the_agents_choices_and_steers_it_by_voice_mid_task():
     from app.browser_agent import Control

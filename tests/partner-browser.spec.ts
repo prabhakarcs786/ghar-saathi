@@ -1,0 +1,143 @@
+import { chromium, expect, test, type Page } from '@playwright/test'
+import { resolve } from 'node:path'
+
+// Exercise the shipped content script and service worker against browser pages.
+// Both HTTPS partner and payment responses are fulfilled locally.
+async function helper(page: Page, op: string, args: Record<string, unknown> = {}) {
+  return page.evaluate(({ op, args }) => new Promise<{ ok: boolean; error?: string; result: Record<string, unknown> }>((done, reject) => {
+    const id = Math.random()
+    const timer = setTimeout(() => { window.removeEventListener('message', receive); reject(new Error(`Helper timed out on ${op}`)) }, 15000)
+    function receive(event: MessageEvent) {
+      const data = event.data
+      if (event.source !== window || data?.source !== 'gharsaathi-tab-helper') return
+      if (data.type === 'ready') window.postMessage({ source: 'gharsaathi-tab-studio', type: 'command', helperId: data.helperId, id, op, args }, location.origin)
+      if (data.type === 'result' && data.id === id) {
+        clearTimeout(timer)
+        window.removeEventListener('message', receive)
+        done(data)
+      }
+    }
+    window.addEventListener('message', receive)
+    window.postMessage({ source: 'gharsaathi-tab-studio', type: 'ping' }, location.origin)
+  }), { op, args })
+}
+
+for (const displayScale of [1, 2]) test(`the unpacked helper controls the native pane at ${displayScale}× and resumes on its receipt`, async () => {
+  const extension = resolve('extension')
+  const context = await chromium.launchPersistentContext('', {
+    channel: 'chromium', headless: true, deviceScaleFactor: displayScale, ignoreDefaultArgs: ['--disable-extensions'],
+    args: [`--force-device-scale-factor=${displayScale}`, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
+      '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'],
+  })
+  try {
+    await context.route('https://m.uber.com/**', route => route.fulfill({
+      contentType: 'text/html', body: route.request().url().endsWith('/receipt')
+        ? '<h1>Booking reference CAB-4567</h1>'
+        : '<label>Destination <input autofocus></label><a href="https://gateway.test/">Continue</a>',
+    }))
+    await context.route('https://gateway.test/**', route => route.fulfill({
+      contentType: 'text/html', body: '<label>Test payment field <input></label><a href="https://m.uber.com/receipt">Finish</a>',
+    }))
+    const studio = context.pages()[0]
+    await studio.route('http://127.0.0.1:5173/**', route => route.fulfill({ contentType: 'text/html', body: '<h1>Studio</h1>' }))
+    await studio.goto('http://127.0.0.1:5173/')
+    const opened = await helper(studio, 'open', { url: 'https://m.uber.com/', site: 'uber' })
+    expect(opened.ok, opened.error).toBe(true)
+    const partner = context.pages().find(page => page !== studio)!
+    // A tabs.create navigation can start before Playwright attaches its routes.
+    await partner.goto('https://m.uber.com/')
+    await expect(partner.getByLabel('Destination')).toBeVisible()
+    await partner.getByLabel('Destination').focus()
+    const worker = context.serviceWorkers()[0]
+    const splits = await worker.evaluate(async () => {
+      const { tabs } = (globalThis as unknown as { chrome: { tabs: { createSplit?: unknown; query: (q: object) => Promise<{ splitViewId?: number }[]> } } }).chrome
+      return typeof tabs.createSplit === 'function' ? (await tabs.query({})).map(tab => tab.splitViewId) : null
+    })
+    if (splits) {
+      expect(opened.result.split).toBe(true)
+      expect(splits).toHaveLength(2)
+      expect(splits[0]).toBeGreaterThanOrEqual(0)
+      expect(splits[0]).toBe(splits[1])
+    }
+    if (opened.result.split) {
+      // Derive the target the way the model does: from actual screenshot pixels.
+      // A split compositor can capture a different area from the layout viewport.
+      await partner.evaluate(() => {
+        const button = document.createElement('button')
+        button.textContent = 'Choose Airport'
+        button.style.cssText = 'position:fixed;left:108px;top:211px;width:90px;height:35px;background:#23e79a;border:0;color:#000'
+        button.addEventListener('click', event => { if (event.isTrusted) button.dataset.clicked = 'yes' })
+        document.body.appendChild(button)
+      })
+      const cdp = await context.newCDPSession(partner)
+      const { windowId } = await cdp.send('Browser.getWindowForTarget')
+      const sizes = new Set<number>()
+      for (const width of [1280, 1040]) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 940, deviceScaleFactor: displayScale, mobile: false })
+        expect(await partner.evaluate(() => devicePixelRatio)).toBe(displayScale)
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width, height: 800 } })
+        const shot = await helper(studio, 'shot', { format: 'png' })
+        expect(shot.ok, shot.error).toBe(true)
+        const point = await studio.evaluate(async base64 => {
+          const img = new Image()
+          img.src = 'data:image/png;base64,' + base64
+          await img.decode()
+          const canvas = document.createElement('canvas')
+          canvas.width = img.naturalWidth
+          canvas.height = img.naturalHeight
+          const ctx = canvas.getContext('2d')!
+          ctx.drawImage(img, 0, 0)
+          const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+          let minX = canvas.width, minY = canvas.height, maxX = 0, maxY = 0
+          for (let i = 0; i < pixels.length; i += 4) {
+            if (pixels[i] !== 35 || pixels[i + 1] !== 231 || pixels[i + 2] !== 154) continue
+            const x = (i / 4) % canvas.width, y = Math.floor(i / 4 / canvas.width)
+            minX = Math.min(minX, x); minY = Math.min(minY, y)
+            maxX = Math.max(maxX, x); maxY = Math.max(maxY, y)
+          }
+          if (minX > maxX) throw Error('Target is missing from captured native pane')
+          return { width: canvas.width, height: canvas.height, x: (minX + maxX) / 2 / canvas.width * 1100, y: (minY + maxY) / 2 / canvas.height * 760 }
+        }, String(shot.result.data))
+        sizes.add(point.width)
+        const probe = await helper(studio, 'probe', {x: point.x, y: point.y, final: 'Pay'})
+        expect(probe.result.info).toMatchObject({text:'Choose Airport'})
+        await partner.getByRole('button', {name:'Choose Airport'}).evaluate(button => button.removeAttribute('data-clicked'))
+        expect((await helper(studio, 'click', point)).ok).toBe(true)
+        await expect(partner.getByRole('button', {name:'Choose Airport'})).toHaveAttribute('data-clicked', 'yes')
+      }
+      expect(sizes.size).toBeGreaterThan(1)
+      await cdp.send('Emulation.clearDeviceMetricsOverride')
+      await cdp.detach()
+      await partner.getByLabel('Destination').focus()
+    }
+    expect((await helper(studio, 'type', { text: 'Indiranagar' })).ok).toBe(true)
+    await expect(partner.getByLabel('Destination')).toHaveValue('Indiranagar')
+    // A partner can render card fields in place, without navigating to /checkout.
+    await partner.evaluate(() => {
+      const card = document.createElement('input')
+      card.autocomplete = 'cc-number'
+      document.body.append(card)
+    })
+    const sensitive = await helper(studio, 'shot')
+    expect(sensitive.ok).toBe(false)
+    expect(sensitive.result.privateRequired).toBe(true)
+    expect((await helper(studio, 'resume')).ok).toBe(false)
+    await partner.locator('input[autocomplete="cc-number"]').evaluate(field => field.remove())
+    expect((await helper(studio, 'resume')).ok).toBe(true)
+    const pause = await helper(studio, 'pause')
+    expect(pause.ok, pause.error).toBe(true)
+    await partner.getByRole('link', { name: 'Continue' }).click()
+    await partner.getByLabel('Test payment field').fill('private test value')
+    expect((await helper(studio, 'shot')).ok).toBe(false)
+    expect((await helper(studio, 'type', { text: 'agent input' })).ok).toBe(false)
+    expect((await helper(studio, 'resume')).ok).toBe(false)
+    await expect(partner.getByLabel('Test payment field')).toHaveValue('private test value')
+    await partner.getByRole('link', { name: 'Finish' }).click()
+    const resumed = await helper(studio, 'resume')
+    expect(resumed.ok, resumed.error).toBe(true)
+    expect((await helper(studio, 'text')).result.text).toContain('CAB-4567')
+    expect(context.pages()).toHaveLength(2)
+    expect((await helper(studio, 'release')).ok).toBe(true)
+    await expect.poll(() => context.pages().length).toBe(1)
+  } finally { await context.close() }
+})

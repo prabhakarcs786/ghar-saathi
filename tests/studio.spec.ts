@@ -225,6 +225,127 @@ const catalogue = (saved = false) => [
 ]
 const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 
+test('leaving Studio cancels a pending microphone request without sending its booking to a later call', async ({ page }) => {
+  const said: string[] = []
+  let starts = 0
+  const now = Date.now()
+  const session = { id: 'GS-9001', language: 'English', area: 'Indiranagar', phase: 'listening', issue: null,
+    category: null, provider: null, price_low: null, price_high: null, slot: null, emergency: false, assisted: false,
+    reason: null, duplicate_of: null, created: now, updated: now, turns: [], events: [] }
+  await page.addInitScript(() => {
+    const getMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+    let first = true
+    navigator.mediaDevices.getUserMedia = async constraints => {
+      const stream = await getMedia(constraints)
+      if (first) {
+        first = false
+        document.documentElement.dataset.firstMic = 'waiting'
+        await new Promise<void>(resolve => window.addEventListener('release-first-mic', () => resolve(), { once: true }))
+        const [track] = stream.getAudioTracks()
+        setTimeout(() => { document.documentElement.dataset.firstMic = track.readyState }, 0)
+      }
+      return stream
+    }
+  })
+  await page.route('**/api/agent/sites**', route => route.fulfill({ json: catalogue() }))
+  await page.routeWebSocket('**/api/live', ws => {
+    starts++
+    ws.onMessage(message => {
+      if (typeof message !== 'string') return
+      const data = JSON.parse(message)
+      if (!data.type) ws.send(JSON.stringify({ type: 'ready', session }))
+      if (data.type === 'text') said.push(data.text)
+    })
+  })
+  await page.goto('/#studio')
+  await page.locator('#sbrowser-task').fill('Find a table for two tomorrow')
+  await page.getByRole('button', { name: 'Ask Saathi' }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-first-mic', 'waiting')
+  await page.getByRole('link', { name: 'Operations' }).click()
+  await page.getByRole('link', { name: 'Voice Studio' }).click()
+  await page.getByRole('button', { name: 'Call Saathi', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'End call' })).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new Event('release-first-mic')))
+  await expect(page.locator('html')).toHaveAttribute('data-first-mic', 'ended')
+  await expect(page.getByRole('button', { name: 'End call' })).toBeEnabled()
+  expect(starts).toBe(1)
+  expect(said).toEqual([])
+})
+
+for (const split of [false, true]) {
+  test(`real booking uses the same session through private handoff and resume (split=${split})`, async ({ page }) => {
+    const controls: string[] = []
+    let starts = 0, resumes = 0
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = async () => { throw new Error('A typed request should not open the microphone.') }
+      window.addEventListener('message', ({ data }) => {
+        if (data.source !== 'gharsaathi-tab-studio') return
+        if (data.type === 'ping') window.postMessage({ source: 'gharsaathi-tab-helper', type: 'ready', version: '1.3.1', helperId: 'test-helper' }, location.origin)
+        if (data.type === 'local' && data.op === 'focus') document.documentElement.dataset.focusedPartner = 'true'
+      })
+    })
+    await page.route('**/api/agent/sites**', route => route.fulfill({ json: catalogue() }))
+    await page.routeWebSocket('**/api/agent', ws => {
+      const send = (message: object) => ws.send(JSON.stringify(message))
+      const partner = { site: 'Uber', key: 'uber', host: 'm.uber.com', real: true, helper: true }
+      ws.onMessage(message => {
+        const data = JSON.parse(String(message))
+        if (!data.type) {
+          starts++
+          expect(data).toMatchObject({ site: 'uber', helper: 'partner-handoff-v2' })
+          send({ type: 'opening', ...partner, task: data.task })
+          send({ type: 'started', ...partner, saved_login: false, split })
+          if (!split) send({ type: 'frame', image: pixel, url: 'https://m.uber.com/ride' })
+        } else if (data.type === 'pause') {
+          controls.push('pause')
+          send({ type: 'ask', kind: 'takeover', reason: 'Review your payment in the partner tab.' })
+          send({ type: 'status', text: 'Partner tab connected.' })
+          send({ type: 'frame', image: pixel, url: 'https://m.uber.com/private' })
+        } else if (data.type === 'answer') {
+          expect(data).toMatchObject({ kind: 'takeover', value: 'resume' })
+          resumes++
+          if (resumes === 1) send({ type: 'ask', kind: 'takeover', reason: 'Finish the payment and return to Uber.' })
+          else {
+            send({ type: 'status', owner: 'agent', text: 'Saathi resumed on Uber.' })
+            if (!split) send({ type: 'frame', image: pixel, url: 'https://m.uber.com/trip' })
+            send({ type: 'step', action: 'inspect', intent: 'Read the trip summary' })
+          }
+        } else if (data.type === 'stop') controls.push('stop')
+      })
+    })
+    await page.goto('/#studio')
+    if (split) await page.setViewportSize({ width: 700, height: 900 })
+    await page.getByRole('button', { name: 'Find a cab' }).click()
+    const browser = page.getByRole('region', { name: /Saathi.s browser/ })
+    await expect(browser.getByRole('heading', { name: 'Choose a cab website' })).toBeVisible()
+    await expect(browser.getByRole('button', { name: /Saathi Dineout/ })).toHaveCount(0)
+    await browser.getByRole('button', { name: /Uber/ }).click()
+    await browser.getByLabel('Booking request').fill('Find a cab from Indiranagar to Koramangala')
+    await browser.getByRole('button', { name: 'Start booking' }).click()
+    if (split) {
+      await expect(browser.getByRole('heading', { name: 'Uber is open beside Studio' })).toBeVisible()
+      await expect(browser.getByRole('img')).toHaveCount(0)
+    } else await expect(browser.getByRole('img', { name: /Live view/ })).toBeVisible()
+    if (split) await page.evaluate(() => window.postMessage({ source: 'gharsaathi-tab-helper', type: 'private_required', helperId: 'test-helper' }, location.origin))
+    else await browser.getByRole('button', { name: 'Take control' }).click()
+    const handoff = browser.getByRole('group', { name: 'You have control' })
+    await expect(handoff).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    await expect(browser.getByRole('img')).toHaveCount(0)
+    await expect(browser.locator('.sbrowser-address')).toHaveText('m.uber.com')
+    await handoff.getByRole('button', { name: 'Show partner tab' }).click()
+    await expect(page.locator('html')).toHaveAttribute('data-focused-partner', 'true')
+    await handoff.getByRole('button', { name: 'Resume Saathi' }).click()
+    await expect(handoff).toContainText('Finish the payment and return to Uber.')
+    await handoff.getByRole('button', { name: 'Resume Saathi' }).click()
+    await expect(browser.locator('.agent-log')).toContainText('Read the trip summary')
+    await expect(handoff).toHaveCount(0)
+    await browser.getByRole('button', { name: 'Stop', exact: true }).click()
+    await expect.poll(() => controls).toEqual(['pause', 'stop'])
+    expect(starts).toBe(1)
+  })
+}
+
 test('saathi browser is voice-first: a task starts a Gemini Live call, the agent asks on the call, spoken words steer it, and Stop reaches it', async ({ page }, info) => {
   test.setTimeout(60_000)
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
@@ -264,6 +385,10 @@ test('saathi browser is voice-first: a task starts a Gemini Live call, the agent
   await expect(browser.getByRole('heading', { name: 'Partners Saathi can book on' })).toBeVisible()
   await expect(browser.getByRole('button', { name: /Zomato/ })).toBeDisabled()
   await expect(browser.getByRole('button', { name: /Zomato/ })).toContainText('Needs the helper')
+  await page.evaluate(() => window.postMessage({ source: 'gharsaathi-tab-helper', type: 'ready', version: '1.3.0', helperId: 'outdated-helper' }, location.origin))
+  await expect(browser.getByRole('button', { name: /Zomato/ })).toContainText('Update helper')
+  await expect(browser.getByRole('button', { name: /Zomato/ })).toBeDisabled()
+  await expect(browser).toContainText('Install version 1.3.1 or newer')
   await browser.locator('.sbrowser-tile', { hasText: 'Saathi Dineout' }).click()
   await expect(browser.getByRole('button', { name: 'Talk to Saathi' })).toBeVisible()
   await page.locator('#sbrowser-task').fill('Book a table at Malgudi Mess for 2 tonight at 8.')
@@ -373,7 +498,7 @@ test('saathi browser on a call: Saathi opens the website from the conversation, 
   await approve.getByRole('button', { name: 'Yes, book it' }).click()
   await expect.poll(() => said[2]).toBe('Yes, book it on the website.')
   await expect(browser.locator('.agent-result.ok')).toContainText('Booked · SDO-1001')
-  await expect(browser.locator('.agent-result.ok')).toContainText('WhatsApp')
+  await expect(browser.locator('.agent-result.ok')).toContainText('Confirmed on Saathi Dineout')
   await expect(page.locator('.confirmed-line')).toHaveText('GS-3001 confirmed')
   expect(answers).toEqual([{ type: 'agent_answer', kind: 'phone', value: '98765 43210' }, { type: 'agent_answer', kind: 'otp', value: '482913' }])
   expect(said.join(' ')).not.toMatch(/98765|482913/)

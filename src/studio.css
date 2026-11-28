@@ -197,6 +197,11 @@
 }
 
 /* Saathi's browser: the partner website Saathi works on, shown live inside Voice Studio */
+.browser-shortcuts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.browser-shortcuts > span, .browser-shortcuts button { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+.browser-shortcuts > span { color: var(--dim); margin-right: 4px; }
+.browser-shortcuts button { min-height: 36px; padding: 6px 12px; color: #d1fae5; background: #142c24; border: 1px solid #355e4f; border-radius: 9px; cursor: pointer; }
+.browser-shortcuts button:hover { background: #214134; }
 .sbrowser { margin-top: 20px; padding: 20px 22px 22px; border-radius: 20px; scroll-margin: 90px; transition: box-shadow .4s, border-color .4s; }
 .sbrowser.running { border-color: rgba(110,231,183,.45); box-shadow: 0 0 0 1px rgba(110,231,183,.18), 0 24px 60px -30px rgba(52,211,153,.55); }
 .sbrowser-head { display: flex; align-items: flex-start; gap: 12px; }
@@ -217,6 +222,7 @@
 .sbrowser-newtab { min-height: 420px; padding: 34px 28px 30px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; color: #10201c; background: radial-gradient(circle at 50% 0%, #ffffff, #eef3f1 70%); }
 .sbrowser-newtab h3 { font: 720 20px/1.3 var(--display); }
 .sbrowser-hint { margin-top: -6px; font-size: 13px; color: #4b5d57; }
+.sbrowser-all { color: #075d50; border: 0; background: none; padding: 4px 8px; text-decoration: underline; cursor: pointer; }
 .sbrowser-offline { display: flex; gap: 6px; align-items: center; color: #92400e; font-size: 14px; }
 .sbrowser-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 12px; width: 100%; max-width: 680px; margin-top: 6px; }
 .sbrowser-tile { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 16px 10px 12px; border-radius: 16px; border: 1px solid rgba(16,32,28,.1); background: #fff; color: #10201c; cursor: pointer; transition: transform .2s, box-shadow .2s, border-color .2s; }
@@ -231,6 +237,7 @@
 .sbrowser-newtab blockquote { margin: 10px 0 0; max-width: 520px; font: 600 15px/1.45 var(--display); color: #24413a; }
 .sbrowser-local { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 12px; font-size: 12px; line-height: 1.5; color: #bfdbfe; background: rgba(59,130,246,.1); border: 1px solid rgba(96,165,250,.3); }
 .sbrowser-local .text-action { display: block; margin-top: 4px; color: #93c5fd; }
+.sbrowser-local strong, .sbrowser-local span { display: block; }
 .sbrowser-install { width: 100%; max-width: 680px; margin-top: 4px; padding: 14px 16px; border-radius: 14px; text-align: left; background: #fffbeb; border: 1px solid #fcd34d; color: #3f3a1f; font-size: 13px; line-height: 1.5; }
 .sbrowser-install strong { display: flex; gap: 7px; align-items: center; font-size: 14px; color: #78350f; }
 .sbrowser-install p { margin: 4px 0 6px; }
@@ -254,6 +261,13 @@
 .sbrowser-viewport { position: relative; background: #f7f7f5; }
 .sbrowser-page { position: relative; aspect-ratio: 1100 / 760; overflow: clip; }
 .sbrowser-page img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.sbrowser-private { display: grid; align-content: center; justify-items: start; gap: 10px; min-height: 225px; padding: clamp(18px, 4vw, 36px); color: #dcfce7; background: #10251e; }
+.sbrowser-private h3 { font: 700 20px/1.3 var(--display); }
+.sbrowser-private p { max-width: 54ch; font-size: 14px; line-height: 1.5; color: #cedfd7; }
+.sbrowser-private .answer-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.sbrowser-private .button { min-height: 40px; }
+.sbrowser-split { min-height: 140px; }
+.native-split .sbrowser-ask { position: static; transform: none; width: auto; margin: 0; border-radius: 0; animation: none; }
 .sbrowser-blank { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 10px; padding: 24px; text-align: center; color: #4b5d57; background: radial-gradient(circle at 50% 35%, #ffffff, #eef2f0); font-size: 14px; }
 .sbrowser-blank svg { color: #0f766e; }
 .sbrowser-blank p { display: flex; gap: 6px; align-items: center; }
@@ -299,7 +313,17 @@
 @keyframes sb-rise { from { opacity: 0; transform: translate(-50%, 16px); } }
 @media (max-width: 860px) {
   .sbrowser-body { grid-template-columns: 1fr; }
-  .sbrowser-pill, .sbrowser-nav { display: none; }
+  .sbrowser-nav { display: none; }
+  .sbrowser-head { flex-wrap: wrap; }
+  .sbrowser-head > div { flex: 1; min-width: 155px; }
   .sbrowser-ask { position: static; transform: none; width: auto; margin: 10px; animation: none; }
+}
+@media (max-width: 500px) {
+  .browser-shortcuts > span { width: 100%; }
+  .sbrowser { padding: 14px; }
+  .sbrowser-newtab { min-height: 0; padding: 20px 12px; }
+  .sbrowser-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sbrowser-task .answer-row { flex-wrap: wrap; }
+  .sbrowser-status { white-space: normal; }
 }
 @media (prefers-reduced-motion: reduce) { .spin, .sbrowser-pill i, .sbrowser-cursor, .sbrowser-cursor i, .sbrowser-ask { animation: none; } }

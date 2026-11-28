@@ -11,7 +11,7 @@ import itertools
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from .browser_agent import FIELDS, FOCUSED, PROBE, TEXT, Site
+from .browser_agent import FIELDS, FOCUSED, PROBE, TEXT, HandoffRequested, Site
 from .desk import Refused
 
 CALL_SECONDS = 40
@@ -28,6 +28,7 @@ class Bridge:
         self.send = send
         self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.ids = itertools.count(1)
+        self.closed = False
 
     def handle(self, message: dict[str, Any]) -> None:
         try:
@@ -41,15 +42,20 @@ class Bridge:
             future.set_result(result)
         elif result.get('closed'):
             future.set_exception(HelperGone(str(message.get('error') or 'The partner tab is no longer connected.')[:200]))
+        elif result.get('privateRequired'):
+            future.set_exception(HandoffRequested(str(message.get('error') or 'Complete this private step in the partner tab.')[:200]))
         else:
             future.set_exception(RuntimeError(str(message.get('error') or 'The helper could not do that.')[:200]))
 
     def close(self) -> None:
+        self.closed = True
         for future in self.pending.values():
             if not future.done():
                 future.set_exception(HelperGone('The Studio page closed.'))
 
     async def call(self, op: str, **args: Any) -> dict[str, Any]:
+        if self.closed:
+            raise HelperGone('The Studio page closed.')
         key = next(self.ids)
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.pending[key] = future
@@ -67,7 +73,7 @@ class Bridge:
             opened = await self.call('open', url=site.start_for(area), site=site.key)
         except (HelperGone, RuntimeError) as error:
             raise Refused(f'{site.name} could not be opened in your Chrome: {error}') from error
-        page = RemotePage(self, str(opened.get('url') or site.start_for(area)))
+        page = RemotePage(self, str(opened.get('url') or site.start_for(area)), opened.get('split') is True)
         try:
             yield page
         finally:
@@ -80,8 +86,10 @@ class RemotePage:
 
     remote = True
 
-    def __init__(self, bridge: Bridge, url: str):
+    def __init__(self, bridge: Bridge, url: str, split: bool = False):
         self.bridge, self.url, self.closed = bridge, url, False
+        self.split = split
+        self.check_control: Callable[[], None] | None = None
         self.mouse, self.keyboard = _Mouse(self), _Keyboard(self)
         self.context, self.pages = self, [self]
 
@@ -92,6 +100,8 @@ class RemotePage:
         return self.closed
 
     async def do(self, op: str, **args: Any) -> dict[str, Any]:
+        if self.check_control and op not in ('pause', 'resume'):
+            self.check_control()
         try:
             result = await self.bridge.call(op, **args)
         except HelperGone:

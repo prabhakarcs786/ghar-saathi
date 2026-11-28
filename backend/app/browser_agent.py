@@ -31,6 +31,7 @@ MAX_STEPS = 45
 RUN_SECONDS = 420
 ANSWER_SECONDS = 240
 MODEL_SECONDS = 22
+HANDOFF_PROTOCOL = 'partner-handoff-v2'
 DECISION_SECONDS = 45
 MAX_MODEL_ATTEMPTS = 3
 # Screenshots kept in the conversation; older ones are dropped to keep each request small.
@@ -58,11 +59,12 @@ PROBE = r"""([x, y, final]) => {
   const clickable = control.matches('button, a, input[type=submit], input[type=button], [role=button]');
   const active = document.activeElement, box = active && active.matches('input, textarea, [contenteditable=""], [contenteditable=true]') ? active.getBoundingClientRect() : null;
   const here = !!box && x !== null && x >= box.left - 30 && x <= box.right + 30 && y >= box.top - 30 && y <= box.bottom + 30;
-  return {text, here, final: clickable && new RegExp(final, 'i').test(text), credential: !!field && /otp|one-time|phone|mobile|password|\btel\b/i.test(hint)};
+  const payment = (!!field && /cc-|card[\s_-]?(?:number|num|holder|no\b)|expir(?:ation|y|es?)|cvv|cvc|(?:\b|_)(?:upi|vpa)/i.test(hint)) || (clickable && /\b(pay(?:ment)?|checkout|check out|upi)\b/i.test(text));
+  return {text, here, payment, final: clickable && new RegExp(final, 'i').test(text), credential: !!field && /otp|one-time|phone|mobile|password|username|\btel\b/i.test(hint)};
 }"""
 FIELDS = {'phone': 'input[autocomplete=tel], input[type=tel], input[name*=phone i], input[name*=mobile i]',
           'otp': 'input[autocomplete=one-time-code], input[name*=otp i], input[id*=otp i]'}
-TEXT = '() => document.body ? document.body.innerText : ""'
+TEXT = """() => (document.querySelector('main,[role=main]') || document.body)?.innerText || ''"""
 FOCUSED = "() => !!document.activeElement && document.activeElement.matches('input, textarea, [contenteditable=\"\"], [contenteditable=true]')"
 # Applied to every screenshot, so the number and OTP the customer typed never reach Gemini or the logs as pixels.
 HIDE = f'{FIELDS["phone"]}, {FIELDS["otp"]}, input[type=password] {{ -webkit-text-security: disc !important; }}'
@@ -72,7 +74,7 @@ SYSTEM = """You are the browser agent of GharSaathi, a voice booking assistant i
 
 Rules you must follow:
 1. Stay on {site}. Do not open other websites.
-2. Sign-in: if the site asks for a mobile number or an OTP, click that input field, then call ask_user with kind "phone" or "otp". The customer types it themselves. Never type a phone number, OTP or password yourself.
+2. On a real partner, call ask_user with kind "takeover" for any sign-in, verification or payment. The customer uses their own partner tab. Never type a credential or payment detail. On the demo site, use kind "phone" or "otp" for its demo sign-in.
 3. Before the final action that books, orders or pays (for example "Confirm booking", "Place order", "Pay"), call ready_to_confirm with a one-line summary of exactly what will be booked: place, day, time, number of people or items, and price. Click the final button only after the result says the customer approved, and click it once.
 4. Never solve CAPTCHAs, accept terms or cookie consent for the customer, or enter card or UPI details. Call ask_user with kind "takeover" and explain.
    If payment is needed, call ready_to_confirm first; after approval, call ask_user with kind "takeover" so the customer pays in the browser window themselves.
@@ -81,7 +83,8 @@ Rules you must follow:
 7. When finished, reply with one short sentence that includes the booking ID shown on the page.
 8. The customer is on a voice call with you and watches every step. When the task leaves a real choice open (which restaurant, bus, slot, seat or car type),
    call ask_user with kind "choice" and one short question naming the top 2 or 3 options with time and price, then follow the answer.
-9. A function result may contain "customer_says": a new instruction the customer just spoke. Follow it from the next step."""
+9. A function result may contain "customer_says": a new instruction the customer just spoke. Follow it from the next step.
+10. If the customer asks to keep the current city or location, read the listings already visible. You may dismiss a location prompt. If you need another city to continue, ask the customer before changing it."""
 FUNCTIONS: list[dict[str, Any]] = [
     {'name': 'ask_user', 'description': 'Ask the customer: to type their mobile number or OTP into the focused field themselves, to choose between options (kind "choice", answered by voice), or to take over a step you must not do.',
      'parameters_json_schema': {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['phone', 'otp', 'choice', 'takeover']}, 'reason': {'type': 'string'}}, 'required': ['kind', 'reason']}},
@@ -119,6 +122,10 @@ class SearchStalled(InputNotChanged):
 
 class Stopped(Exception):
     """The run ends; the message is shown to the customer."""
+
+
+class HandoffRequested(Exception):
+    """Stop using this observation and let the customer work privately in the partner tab."""
 
 
 def model_issue(error: Exception) -> str | None:
@@ -168,6 +175,7 @@ class Site:
 # Real partners refuse automated browsers from cloud servers, so they run in a visible Chrome on the customer's own computer.
 REAL_FINAL = r'\b(confirm|place order|pay|proceed|complete booking|book now|book (a |your )?(table|ride|seats?|tickets?)|reserve|request)\b'
 REAL = {site.key: site for site in (
+    Site('district', 'District', 'https://www.district.in/dining/{city}/restaurants', ('district.in',), local=True, kind='table', real=True, final=REAL_FINAL),
     Site('zomato', 'Zomato', 'https://www.zomato.com/{city}/restaurants', ('zomato.com',), local=True, kind='table', real=True, final=REAL_FINAL),
     Site('swiggy', 'Swiggy Dineout', 'https://www.swiggy.com/dineout', ('swiggy.com',), local=True, kind='table', real=True, final=REAL_FINAL),
     Site('uber', 'Uber', 'https://m.uber.com/', ('uber.com',), local=True, kind='cab', real=True, final=REAL_FINAL),
@@ -234,7 +242,7 @@ class Agents:
 
     def catalogue(self, device: str = '') -> list[dict[str, Any]]:
         """Every partner, with whether this server can open it and what this browser has stored for it."""
-        listed = [*self.sites.values(), *(site for key, site in REAL.items() if key not in self.sites)]
+        listed = (REAL | self.sites).values()
         # A local Chrome profile may or may not hold a sign-in, so it is reported as stored browser data only.
         return [{'key': site.key, 'name': site.name, 'kind': site.kind, 'host': site.host, 'real': site.real, 'local': site.local, 'available': site.key in self.sites,
                  'saved_login': bool(device) and site.key in self.sites and not site.local and self.saved(device, site),
@@ -307,13 +315,42 @@ class Control:
     def __init__(self) -> None:
         self.answers: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.stop = asyncio.Event()
+        self.pause = asyncio.Event()
+        self.private = False
+        self.awaiting_resume = False
         self.instructions: list[str] = []
+
+    def request_pause(self) -> None:
+        if not self.private:
+            self.pause.set()
+
+    def answer(self, message: dict[str, Any]) -> None:
+        if self.private:
+            if not self.awaiting_resume or message.get('kind') != 'takeover' or message.get('value') != 'resume':
+                return
+            self.awaiting_resume = False
+        self.answers.put_nowait(message)
 
 
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
 REFERENCE = re.compile(r'\b[A-Z]{2,5}-\d{3,}\b')
-# Real partners use their own ID formats; take the one the model read off the confirmation page.
-REAL_REFERENCE = re.compile(r'\b(?:booking|reference|ticket|trip|order|pnr|confirmation)\s*(?:id|no\.?|number|code)?\s*(?:is|:)?\s*#?([A-Z0-9][A-Z0-9-]{4,23})', re.I)
+# Only a labelled reference rendered by the partner can be recorded.
+REAL_REFERENCE = re.compile(r'\b(?:booking|reference|ticket|trip|ride|order|pnr|confirmation)\s*(?:id|no\.?|number|code|reference)?\s*(?:is\b|:)?\s*#?([A-Z0-9][A-Z0-9-]{4,63})\b', re.I)
+UNCONFIRMED = re.compile(r'\b(?:booking|reservation|trip|ride|order|payment|transaction)\s*(?:status\s*[:·-]?\s*|(?:is|was|has been)\s+)?(?:failed|unsuccessful|pending|declined|cancelled|canceled)\b|\b(?:awaiting|pending)\s+(?:payment|confirmation)\b', re.I)
+CONFIRMED = re.compile(r'\b(?:booking|reservation|table|trip|ride|order|ticket|seat)\s+(?:(?:is|was|has been|is now)\s+)?(?:confirmed|booked|reserved|placed|successful|confirmation)\b|\b(?:successfully\s+(?:booked|reserved)|(?:your\s+)?driver\s+is\s+(?:on the way|arriving))\b', re.I)
+HISTORY_HEADING = re.compile(r'^(?:(?:my|your|past|previous|all)\s+(?:bookings|reservations|trips|rides|orders|tickets)|(?:booking|order|trip|ride|ticket)\s+history)$', re.I)
+HISTORY_PATH = re.compile(r'/(?:history|past[-_](?:bookings|reservations|trips|rides|orders|tickets))(?:/|$)|/(?:my[-_])?(?:bookings|reservations|trips|rides|orders|tickets)/?$', re.I)
+LOCATION = r'(?:(?:the|my|your|current|selected|default|browsing|site)\s+)*(?:city|location)\b'
+KEEP_LOCATION = re.compile(r"\b(?:do not|don['’]t|never|without)\s+(?:change|changing|switch|switching|set|setting)\s+" + LOCATION
+                           + r'|\b(?:keep|leave)\s+' + LOCATION + r'\s+(?:unchanged|as (?:it )?is|alone|the same)\b'
+                           + r'|\bkeep\s+(?:the |my )?(?:current|same|selected)\s+(?:city|location)\b', re.I)
+ALLOW_LOCATION = re.compile(r'^\s*(?:(?:actually|yes|okay|ok|please|now|instead)[,\s]+)*(?:change|switch|set|update)\s+'
+                            + LOCATION + r'(?:\s+to\s+\S|[.!]?\s*$)', re.I)
+LOCATION_CONTROL = re.compile(r'\b(?:change|switch|set|update|select|choose|detect)\s+' + LOCATION
+                              + r'|\b(?:city|location)\s+(?:selector|picker|dropdown|switcher|menu|button)\b', re.I)
+RIDE_ROUTE_FIELD = re.compile(r'\b(?:pick[- ]?up|drop[- ]?off|destination)\b', re.I)
+DIRECTORY_CITY = re.compile(r'^/(?:(?:dining|city)/([^/]+)|([^/]+)/restaurants(?:/|$))', re.I)
+LOCATION_BLOCK = 'You asked to keep the current location. Use a restaurant or option already visible here, or ask the customer how to proceed.'
 
 
 class Run:
@@ -323,7 +360,7 @@ class Run:
         self.agents, self.emit, self.site, self.task, self.page = agents, emit, site, task, page
         self.system = SYSTEM.format(site=site.name)
         self.history: list[Any] = []
-        control = control or Control()
+        self.control = control = control or Control()
         self.answers, self.stop = control.answers, control.stop
         self.instructions = control.instructions
         self.approved = False
@@ -333,6 +370,15 @@ class Run:
         self.last_click: tuple[float, float, bool] | None = None
         self.missed_input: tuple[str, str] | None = None
         self.search_attempts: dict[str, tuple[tuple[str, str], int]] = {}
+        self.customer_choices: list[str] = []
+        self.final_controls: set[tuple[str, str]] = set()
+        self.keep_location = False
+        for words in task.partition('\n\nLive summary:')[0].splitlines():
+            self.location_instruction(words)
+        self.handed_back = False
+        self.opening_references: set[str] = set()
+        if getattr(page, 'remote', False):
+            page.check_control = self.check_control
         with contextlib.suppress(Exception):
             page.context.on('page', self.adopt)
 
@@ -349,10 +395,20 @@ class Run:
 
     def reference(self, said: str, text: str) -> str | None:
         if self.site.real:
-            found = REAL_REFERENCE.search(said)
-            return found.group(1) if found and re.search(r'\d', found.group(1)) else None
+            path = urlsplit(getattr(self.page, 'url', '')).path
+            headings = [line.strip() for line in text.splitlines() if line.strip()][:3]
+            if HISTORY_PATH.search(path) or any(HISTORY_HEADING.fullmatch(line) for line in headings):
+                return None
+            if UNCONFIRMED.search(text) or not CONFIRMED.search(text):
+                return None
+            references = self.page_references(text)
+            return next(iter(references)) if len(references) == 1 and references.isdisjoint(self.opening_references) else None
         found = REFERENCE.search(said) or REFERENCE.search(text)
         return found.group(0) if found else None
+
+    @staticmethod
+    def page_references(text: str) -> set[str]:
+        return {m.group(1) for m in REAL_REFERENCE.finditer(text) if re.search(r'\d', m.group(1))}
 
     async def send(self, event: dict[str, Any]) -> None:
         with contextlib.suppress(*GONE):
@@ -360,8 +416,11 @@ class Run:
 
     async def snapshot(self) -> bytes:
         # Computer Use requires PNG screenshots in function responses.
+        self.check_control()
         image = await self.page.screenshot(type='png', style=HIDE)
-        await self.send({'type': 'frame', 'image': f'data:image/png;base64,{base64.b64encode(image).decode()}', 'url': self.page.url})
+        self.check_control()
+        if not getattr(self.page, 'split', False):
+            await self.send({'type': 'frame', 'image': f'data:image/png;base64,{base64.b64encode(image).decode()}', 'url': self.page.url})
         return image
 
     async def stream(self) -> None:
@@ -382,16 +441,29 @@ class Run:
                     last = image
                     await self.send({'type': 'frame', 'image': f'data:image/jpeg;base64,{base64.b64encode(image).decode()}', 'url': page.url})
 
+    def check_control(self) -> None:
+        if self.stop.is_set():
+            raise Stopped('Stopped. Nothing more was clicked.')
+        if self.control.pause.is_set():
+            raise HandoffRequested('You asked to take control of the partner tab.')
+
     async def answer(self, kind: str) -> str:
         deadline = time.monotonic() + ANSWER_SECONDS
         while True:
-            get, stop = asyncio.create_task(self.answers.get()), asyncio.create_task(self.stop.wait())
-            done, pending = await asyncio.wait({get, stop}, timeout=max(0.0, deadline - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            if stop in done:
-                raise Stopped('Stopped. Nothing more was clicked.')
+            get = asyncio.create_task(self.answers.get())
+            tasks = [get, asyncio.create_task(self.stop.wait())]
+            if not self.control.private:
+                tasks.append(asyncio.create_task(self.control.pause.wait()))
+            try:
+                done, _ = await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+            self.check_control()
             if get not in done:
+                if self.control.private:
+                    raise Stopped('The handoff timed out. The partner tab is still yours to finish privately.')
                 raise Stopped('No answer came, so the agent stopped. Nothing more was clicked.')
             message = get.result()
             if message.get('kind') == kind:
@@ -451,34 +523,115 @@ class Run:
             if attempt + 1 < MAX_MODEL_ATTEMPTS and time.monotonic() < deadline and issue != previous:
                 await self.send({'type': 'status', 'text': f'{MODEL_ISSUES[issue]} Retrying the same step.'})
                 previous = issue
+        if self.site.real and getattr(self.page, 'remote', False):
+            raise HandoffRequested(f'{MODEL_ISSUES[issue]} You can continue in the partner tab or choose Resume Saathi to try again.')
         raise Stopped(f'{MODEL_ISSUES[issue]} The website agent stopped. Nothing more was clicked.')
 
+    async def decision(self, parts: list[Any]) -> Any:
+        if not getattr(self.page, 'remote', False):
+            return await self.ask_model(parts)
+        self.check_control()
+        model = asyncio.create_task(self.ask_model(parts))
+        pause = asyncio.create_task(self.control.pause.wait())
+        try:
+            await asyncio.wait((model, pause), return_when=asyncio.FIRST_COMPLETED)
+            self.check_control()
+            return model.result()
+        finally:
+            for task in (model, pause):
+                task.cancel()
+            await asyncio.gather(model, pause, return_exceptions=True)
+
+    async def handoff(self, reason: str) -> None:
+        self.control.private = True
+        self.control.awaiting_resume = False
+        self.control.pause.clear()
+        self.approved = False
+        self.last_click = self.missed_input = None
+        self.search_attempts.clear()
+        while not self.answers.empty():
+            self.answers.get_nowait()
+        await self.page.do('pause')
+        while True:
+            self.control.awaiting_resume = True
+            await self.send({'type': 'ask', 'kind': 'takeover', 'reason': reason})
+            if await self.answer('takeover') != 'resume':
+                continue
+            try:
+                await self.page.do('resume')
+            except (RuntimeError, HandoffRequested) as error:
+                reason = str(error)
+                while not self.answers.empty():
+                    self.answers.get_nowait()
+                continue
+            self.control.private = False
+            self.handed_back = True
+            await self.send({'type': 'status', 'owner': 'agent', 'text': 'You returned control. Saathi is checking the current partner page.'})
+            return
+
     async def run(self) -> None:
+        note = f'{self.site.name} is already open. Work from the current screen; do not reopen the homepage.'
+        while True:
+            try:
+                await self.drive(note)
+                return
+            except HandoffRequested as request:
+                await self.handoff(str(request))
+                # Coordinates, batched actions and approvals from before the customer took over
+                # are invalid. Replan on a fresh screenshot while retaining customer choices.
+                self.history.clear()
+                note = (f'The customer returned the same {self.site.name} tab to you. Inspect the CURRENT page. '
+                        'The customer may have changed details, paid, or booked. If a receipt is visible, read its reference and finish immediately. '
+                        'Never repeat a payment or booking. If the outcome is uncertain, ask the customer. '
+                        f'Previous choices: {self.customer_choices[-12:]}. Previous review (verify any changes): {self.booking}.')
+                self.booking = {}
+
+    async def drive(self, note: str) -> None:
         from google.genai import types
+        if self.site.real and getattr(self.page, 'remote', False):
+            text = await self.page.evaluate(TEXT)
+            self.check_control()
+            if not self.handed_back:
+                self.opening_references = self.page_references(text)
+            elif reference := self.reference('', text):
+                await self.finish('', reference)
+                return
         image = await self.snapshot()
-        content = await self.ask_model([types.Part(text=f'Task from the customer: {self.task}\n{self.site.name} is already open. Work from the current screen; do not reopen the homepage.'), types.Part.from_bytes(data=image, mime_type='image/png')])
+        content = await self.decision([types.Part(text=f'Task from the customer: {self.task}\n{note}'), types.Part.from_bytes(data=image, mime_type='image/png')])
         for _ in range(MAX_STEPS):
-            if self.stop.is_set():
-                raise Stopped('Stopped. Nothing more was clicked.')
+            self.check_control()
             calls = [part.function_call for part in content.parts or [] if part.function_call]
             if not calls:
                 said = ' '.join(part.text for part in content.parts or [] if part.text and not part.thought)
                 text = await self.page.evaluate(TEXT)
-                await self.send({'type': 'done', 'summary': said.strip() or 'Finished.', 'url': self.page.url,
-                                 'reference': self.reference(said, text), 'booking': self.booking})
+                self.check_control()
+                can_confirm = not self.site.real or self.handed_back or bool(self.final_controls)
+                await self.finish(said, self.reference(said, text) if can_confirm else None)
                 return
             outcomes = [(call, await self.act(call.name, dict(call.args or {}))) for call in calls]
             image = await self.snapshot()
+            for instruction in self.instructions:
+                self.location_instruction(instruction)
             said, self.instructions[:] = '; '.join(self.instructions), []
             if said:
+                self.customer_choices.append(said)
                 await self.send({'type': 'status', 'text': f'You said: {said}'})
-            content = await self.ask_model([types.Part(function_response=types.FunctionResponse(
+            content = await self.decision([types.Part(function_response=types.FunctionResponse(
                 id=call.id, name=call.name, response={'url': self.page.url, **outcome, **({'customer_says': said} if said and index == 0 else {})},
                 parts=[types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(mime_type='image/png', data=image))]))
                 for index, (call, outcome) in enumerate(outcomes)])
         raise Stopped('The agent took too many steps and stopped. Nothing more was clicked.')
 
+    async def finish(self, said: str, reference: str | None) -> None:
+        summary = said.strip() or 'Finished.'
+        if self.site.real:
+            summary = (f'{self.site.name} shows booking reference {reference}.' if reference else
+                       f'I could not verify a booking reference on {self.site.name}. Check your bookings on the partner site.')
+        await self.send({'type': 'done', 'summary': summary, 'url': self.page.url, 'reference': reference,
+                         'booking': self.booking, 'handed_back': self.handed_back})
+
     async def act(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        self.check_control()
         intent = str(args.pop('intent', '') or '')
         decision = args.pop('safety_decision', None)
         if name == 'ask_user':
@@ -493,7 +646,9 @@ class Run:
                 await self.check(intent or str(decision.get('explanation') or name))
             extra['safety_acknowledgement'] = True
         try:
-            await self.do(name, args)
+            await self.do(name, args, intent)
+        except HandoffRequested:
+            raise
         except InputNotChanged as error:
             key = (self.page.url, str(args.get('text', '')).strip().casefold())
             await self.send({'type': 'status', 'text': str(error)})
@@ -515,27 +670,59 @@ class Run:
         await self.send({'type': 'step', 'action': name, 'intent': intent or name, **point})
         return extra
 
-    async def guard(self, x: float | None, y: float | None, typing: bool = False) -> dict[str, Any] | None:
+    def location_instruction(self, words: str) -> None:
+        if self.site.real and KEEP_LOCATION.search(words):
+            self.keep_location = True
+        elif ALLOW_LOCATION.search(words):
+            self.keep_location = False
+
+    def changing_location(self, text: str) -> bool:
+        if not self.keep_location or (self.site.kind == 'cab' and RIDE_ROUTE_FIELD.search(text)):
+            return False
+        if re.match(r'^\s*(?:(?:click|tap|press)\s+(?:the\s+)?)?(?:close|cancel|dismiss|escape)\b', text, re.I):
+            return False
+        return bool(LOCATION_CONTROL.search(text))
+
+    async def guard(self, x: float | None, y: float | None, typing: bool = False, single_submit: bool = True, escape: bool = False) -> dict[str, Any] | None:
         info = await self.page.evaluate(PROBE, [x, y, self.site.final])
         if not info:
             return None
+        if self.site.real:
+            if info.get('payment') or (info.get('final') and re.search(r'\b(pay|payment|checkout|upi)\b', info['text'], re.I)):
+                raise HandoffRequested('Review the payment and complete it yourself in the partner tab.')
+            if info.get('credential'):
+                raise HandoffRequested('Complete sign-in privately in the partner tab.')
+            label = info.get('text', '').strip()
+            if not escape and (self.changing_location(label) or (self.keep_location and self.site.kind == 'table' and label.lower() in ('city', 'location'))):
+                raise Blocked(LOCATION_BLOCK)
         if typing and info['credential']:
             raise Blocked('This is a sign-in field. Call ask_user so the customer types it themselves.')
         if not typing and info['final']:
+            if not single_submit:
+                raise Blocked('A booking control requires one left click.')
             if not self.approved:
                 raise Blocked(f'"{info["text"]}" books, orders or pays. Call ready_to_confirm and wait for the customer to approve.')
             self.approved = False
+            if self.site.real:
+                control = (self.page.url, info['text'].strip().casefold())
+                if control in self.final_controls:
+                    raise Blocked('That booking control was already submitted. Check the existing booking for its reference.')
+                self.final_controls.add(control)
         return info
 
-    async def do(self, name: str, args: dict[str, Any]) -> None:
+    async def do(self, name: str, args: dict[str, Any], intent: str = '') -> None:
         page = self.page
+        if self.keep_location and name in ('click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'type', 'press_key', 'hotkey', 'navigate'):
+            if self.changing_location(intent):
+                raise Blocked(LOCATION_BLOCK)
         x = args['x'] / 1000 * WIDTH if isinstance(args.get('x'), (int, float)) else None
         y = args['y'] / 1000 * HEIGHT if isinstance(args.get('y'), (int, float)) else None
         clicked, self.last_click = self.last_click, None
         if name in ('click', 'double_click', 'triple_click', 'right_click', 'middle_click'):
             if x is None or y is None:
                 raise Blocked('A click needs x and y.')
-            target = await self.guard(x, y)
+            target = await self.guard(x, y, single_submit=name == 'click')
+            self.check_control()
             if name == 'click' and self.is_search(target):
                 self.count_search('click', str(target.get('text', '')) if target else '')
             button = {'right_click': 'right', 'middle_click': 'middle'}.get(name, 'left')
@@ -583,6 +770,9 @@ class Run:
             combo = '+'.join(KEYS.get(str(key).lower(), str(key)) for key in keys or [])
             if combo in ('Enter', 'Space'):
                 await self.guard(None, None)
+            elif self.site.real:
+                await self.guard(None, None, typing=True, escape=combo == 'Escape')
+            self.check_control()
             await page.keyboard.press(combo)
         elif name == 'scroll':
             amount = int(args.get('magnitude_in_pixels') or 300)
@@ -596,6 +786,11 @@ class Run:
                 url = f'https://{url}'
             if not self.site.allows(url):
                 raise Blocked(f'Only {self.site.name} can be opened.')
+            if self.keep_location and self.site.kind == 'table':
+                current = DIRECTORY_CITY.match(urlsplit(page.url).path)
+                destination = DIRECTORY_CITY.match(urlsplit(url).path)
+                if destination and (not current or current.groups() != destination.groups()):
+                    raise Blocked(LOCATION_BLOCK)
             await page.goto(url, wait_until='domcontentloaded')
         elif name == 'go_back':
             await page.go_back()
@@ -627,7 +822,12 @@ class Run:
     async def ask_user(self, kind: str, reason: str) -> dict[str, Any]:
         if kind == 'choice':
             await self.send({'type': 'ask', 'kind': 'choice', 'reason': reason})
-            return {'result': f'The customer says: {await self.answer("choice")}'}
+            choice = await self.answer('choice')
+            self.customer_choices.append(choice)
+            self.location_instruction(choice)
+            return {'result': f'The customer says: {choice}'}
+        if self.site.real and getattr(self.page, 'remote', False):
+            raise HandoffRequested(reason or 'Complete this private step in the partner tab.')
         if kind not in ('phone', 'otp'):
             await self.send({'type': 'ask', 'kind': 'takeover', 'reason': reason})
             return {'result': f'The customer says: {await self.answer("takeover")}'}
@@ -674,7 +874,7 @@ class Run:
             raise Stopped('You declined, so nothing was booked.')
         self.approved = True
         await self.send({'type': 'status', 'text': 'Approved by you'})
-        return {'result': 'The customer approved. Click the final confirm button now, once.'}
+        return {'result': 'The customer approved the review. For payment, hand control to them. Otherwise click the final confirm button once.'}
 
 
 async def execute(agents: Agents, site: Site, device: str, task: str, emit: Emit, control: Control, area: str = '', bridge: Any = None) -> None:
@@ -687,22 +887,28 @@ async def execute(agents: Agents, site: Site, device: str, task: str, emit: Emit
             await emit(event)
     helper = bridge is not None and site.real
     try:
+        if site.real and not helper:
+            raise Refused(f'{site.name} needs the GharSaathi helper in your Chrome. Install or update it, then refresh Studio.')
         with agents.lines.take():
             saved = not helper and agents.saved(device, site)
             await send({'type': 'opening', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper, 'task': task})
             async with (bridge.page(site, area) if helper else agents.page(site, device, area)) as page:
                 run = Run(agents, emit, site, task, page, control)
-                await send({'type': 'started', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper, 'saved_login': saved and not site.local, 'task': task})
+                await send({'type': 'started', 'site': site.name, 'key': site.key, 'host': site.host, 'real': site.real, 'helper': helper,
+                            'split': getattr(page, 'split', False), 'saved_login': saved and not site.local, 'task': task})
                 main, stopper, frames = asyncio.create_task(run.run()), asyncio.create_task(control.stop.wait()), asyncio.create_task(run.stream())
-                done, _ = await asyncio.wait({main, stopper}, timeout=RUN_SECONDS, return_when=asyncio.FIRST_COMPLETED)
-                stopper.cancel()
-                frames.cancel()
+                try:
+                    done, _ = await asyncio.wait({main, stopper}, timeout=RUN_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task_to_stop in (main, stopper, frames):
+                        if not task_to_stop.done():
+                            task_to_stop.cancel()
+                    await asyncio.gather(main, stopper, frames, return_exceptions=True)
                 if main not in done:
-                    main.cancel()
-                    with contextlib.suppress(BaseException):
-                        await main
                     if control.stop.is_set():
                         await send({'type': 'done', 'summary': 'Stopped. Nothing more was clicked.', 'stopped': True})
+                    elif control.private:
+                        await send({'type': 'done', 'stopped': True, 'summary': 'The session expired. The partner tab is still yours to finish privately.'})
                     else:
                         await send({'type': 'error', 'message': 'The agent took too long and stopped. Nothing more was clicked.'})
                 elif isinstance(main.exception(), Stopped):
@@ -734,26 +940,33 @@ async def serve_agent(ws: WebSocket, agents: Agents, origins: list[str]) -> None
     try:
         start = await asyncio.wait_for(ws.receive_json(), 10)
         task, device = str(start.get('task', '')).strip()[:300], str(start.get('device', ''))
-        key = str(start.get('site', 'dineout'))
+        key = str(start.get('site', ''))
         bridge = None
-        if start.get('helper') is True:
+        if start.get('helper') == HANDOFF_PROTOCOL:
             from .helper import Bridge
             bridge = Bridge(ws.send_json)
-        site = agents.sites.get(key) or (REAL.get(key) if bridge else None)
+        site = agents.sites.get(key) or REAL.get(key)
         area = str(start.get('area', ''))
         if not task or not site or not DEVICE.fullmatch(device):
             raise Refused('Say what to book, on a supported website.')
         control = Control()
 
         async def listen() -> None:
-            while True:
-                message = await ws.receive_json()
-                if message.get('type') == 'stop':
-                    control.stop.set()
-                elif message.get('type') == 'answer':
-                    await control.answers.put(message)
-                elif message.get('type') == 'browser_result' and bridge:
-                    bridge.handle(message)
+            try:
+                while True:
+                    message = await ws.receive_json()
+                    if message.get('type') == 'stop':
+                        control.stop.set()
+                    elif message.get('type') == 'pause' and site.real and bridge:
+                        control.request_pause()
+                    elif message.get('type') == 'answer':
+                        control.answer(message)
+                    elif message.get('type') == 'browser_result' and bridge:
+                        bridge.handle(message)
+            finally:
+                control.stop.set()
+                if bridge:
+                    bridge.close()
 
         listener = asyncio.create_task(listen())
         try:

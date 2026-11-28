@@ -6,7 +6,7 @@ import { Orb } from './Orb'
 import { SaathiBrowser } from './SaathiBrowser'
 import type { AgentSite, AskKind, WebView } from './agent'
 import type { VoiceMode } from './main'
-import { customerPhone, describe, phaseLabel, presets, priceLabel, progressing, quote, regionOf, sampleFor, showsArea, turnLatency, verticalOf, type Area, type Caption, type Category, type Language, type Phase, type Session, type Vertical } from './demo'
+import { describe, phaseLabel, presets, priceLabel, progressing, quote, regionOf, sampleFor, showsArea, turnLatency, verticalOf, type Area, type Caption, type Category, type Language, type Phase, type Session, type Vertical } from './demo'
 
 export interface VoiceUI { mode: VoiceMode; supported: boolean; listening: boolean; starting: boolean; speaking: boolean; interim: string; noise: number; noisy: boolean; setNoisy: (noisy: boolean) => void; setMode: (mode: VoiceMode) => void; onTalk: () => void }
 const modeLabel: Record<VoiceMode, string> = { sim: 'Simulated', live: 'Browser mic', gemini: 'Gemini Live' }
@@ -48,7 +48,7 @@ export const stamp = (value: number) => new Date(value).toLocaleTimeString('en-G
 interface Props {
   session?: Session; language: Language; area: Area; sound: boolean; paused: boolean; voice: VoiceUI; toggleSound: () => void; onStart: (text: string) => void;
   onType: () => void; onCancel: () => void; onConfirm: () => void; onSlot: () => void; onNew: () => void; onOps: () => void; onReply: (text: string) => void;
-  web: WebView; onWebStart: (task: string, site?: AgentSite) => void; onWebPick: (site: AgentSite) => void; onWebAnswer: (kind: AskKind, value: string) => void; onWebStop: () => void;
+  web: WebView; onWebStart: (task: string, site?: AgentSite) => void; onWebPick: (site: AgentSite) => void; onWebAnswer: (kind: AskKind, value: string) => void; onWebPause: () => void; onWebStop: () => void;
 }
 const heroText: Record<string, string> = {
   listening: 'Listening to your request.', matching: 'Finding a local pro.', pricing: 'Checking your estimate.', drafting: 'Preparing your booking.',
@@ -65,8 +65,11 @@ export function Studio(props: Props) {
   const live = voice.mode !== 'sim'
   const gemini = voice.mode === 'gemini'
   const [transcript, setTranscript] = useState(false)
+  const [browserRequest, setBrowserRequest] = useState<{ kind: 'cab' | 'table' }>()
   const isBusy = !!session && progressing(session.phase) || voice.speaking
   const current = session?.phase
+  const websiteBooking = session?.trace.some(step => step.status === 'done' && (step.tool === 'book_on_website' || step.tool === 'web_booking'))
+  const focusBrowser = () => document.getElementById('sbrowser-title')?.closest('section')?.focus()
   const energy = isBusy ? 1 : current === 'review' || current === 'approval' || current === 'clarify' ? 0.45 : 0.08
   const recent = session ? session.trace.slice(-3).reverse() : []
   const waiting = !session || ['confirmed', 'cancelled', 'rejected', 'unavailable', 'escalated', 'merged'].includes(session.phase)
@@ -90,6 +93,7 @@ export function Studio(props: Props) {
     : current === 'approval' || current === 'escalated' ? { icon: Radio, label: 'View handoff', run: props.onOps }
     : current === 'clarify' ? { icon: Keyboard, label: 'Add detail', run: props.onType }
     : waiting ? { icon: Plus, label: 'New session', run: props.onNew }
+    : websiteBooking ? { icon: Globe2, label: 'View partner browser', run: focusBrowser }
     : { icon: Square, label: 'End session', run: props.onCancel }
   function download() {
     if (!session) return
@@ -100,6 +104,11 @@ export function Studio(props: Props) {
   }
   return <>
     {session?.emergency && <div className="emergency" role="alert"><ShieldCheck size={18} /><span><strong>Safety handoff.</strong> Move to safety and call local emergency services in immediate danger. This demo cannot dispatch help.</span></div>}
+    {props.web.state !== 'running' && !props.web.choices && <section className="browser-shortcuts" aria-label="Book on a partner website">
+      <span><Globe2 size={17} /> Book on a partner website</span>
+      <button onClick={() => setBrowserRequest({ kind: 'cab' })}><CarTaxiFront size={15} />Find a cab</button>
+      <button onClick={() => setBrowserRequest({ kind: 'table' })}><UtensilsCrossed size={15} />Reserve a table</button>
+    </section>}
     <div className="studio-grid">
       <section className={'console' + (isBusy ? ' live' : '') + (noisyLine ? ' noisy' : '')} aria-labelledby="agent-title" tabIndex={-1}>
         <div className="console-screen">
@@ -142,16 +151,17 @@ export function Studio(props: Props) {
         </dl>
         {session && showsArea(session.category) && <div className="booking-location"><MapPin size={13}/>{session.area}, {regionOf(session.area)}</div>}
         <div className="booking-foot">
-          {current === 'review' ? <><button className="button primary" onClick={props.onConfirm}><Check size={16}/>Confirm booking</button><button className="text-action" onClick={props.onSlot}>Change slot</button></>
-            : current === 'confirmed' ? <><div className="confirmed-line"><ShieldCheck size={17}/>{session?.id} confirmed</div><p className="foot-note saved"><Send size={13} />Saved to bookings ledger · WhatsApp sent to {customerPhone}</p><div className="inline-links"><button onClick={props.onSlot}>Reschedule</button><button onClick={props.onCancel}>Cancel booking</button></div></>
+          {current === 'review' && websiteBooking ? <button className="text-action" onClick={focusBrowser}><Globe2 size={15}/>Review, approve or stop in Saathi’s browser</button>
+            : current === 'review' ? <><button className="button primary" onClick={props.onConfirm}><Check size={16}/>Confirm booking</button><button className="text-action" onClick={props.onSlot}>Change slot</button></>
+            : current === 'confirmed' ? <><div className="confirmed-line"><ShieldCheck size={17}/>{session?.id} confirmed</div><p className="foot-note saved"><Send size={13} />Saved to bookings ledger</p>{websiteBooking ? <p className="foot-note">Manage this booking on the partner website.</p> : <div className="inline-links"><button onClick={props.onSlot}>Reschedule</button><button onClick={props.onCancel}>Cancel booking</button></div>}</>
             : current === 'duplicate' ? <><p className="foot-note"><Copy size={14} />Possible duplicate of {session?.duplicateOf}</p><div className="answer-row"><button className="button primary" onClick={() => props.onReply('Yes, same issue')}>Same issue</button><button className="button secondary" onClick={() => props.onReply('No, a different issue')}>New issue</button></div></>
             : current === 'verify' ? <><p className="foot-note"><Waves size={14} />Time unclear on a noisy line</p><div className="answer-row"><button className="button primary" onClick={() => props.onReply('Yes')}><Check size={16}/>Yes, that’s right</button><button className="button secondary" onClick={props.onSlot}>Change time</button></div></>
             : <div className="confirmation-lock"><LockKeyhole size={14} />{current === 'approval' ? 'Coordinator approval required' : current === 'merged' ? `Existing booking ${session?.duplicateOf} kept` : current === 'cancelled' || current === 'rejected' ? 'No booking scheduled' : 'Confirmation required'}</div>}
         </div>
       </section>
     </div>
-    <SaathiBrowser view={props.web} area={area} language={language} starting={voice.starting} inCall={gemini && voice.listening} onStart={props.onWebStart} onPick={props.onWebPick} onAnswer={props.onWebAnswer} onStop={props.onWebStop} />
-    <section className="quick" aria-labelledby="quick-title"><div className="section-title"><span className="section-glyph"><Zap size={17}/></span><h2 id="quick-title">Quick requests</h2><div className="section-line"/><span className="small-code">{String(presets.length).padStart(2, '0')} PRESETS</span></div>
+    <SaathiBrowser view={props.web} area={area} language={language} request={browserRequest} starting={voice.starting} inCall={gemini && voice.listening} onStart={props.onWebStart} onPick={props.onWebPick} onAnswer={props.onWebAnswer} onPause={props.onWebPause} onStop={props.onWebStop} />
+    <section className="quick" aria-labelledby="quick-title"><div className="section-title"><span className="section-glyph"><Zap size={17}/></span><h2 id="quick-title">{gemini ? 'Quick requests for Saathi' : 'Try a simulated booking'}</h2><div className="section-line"/></div>
       <div className="request-grid">{presets.map((category, index) => { const Icon = icons[category]; return <button key={category} className={'request ' + categoryClass(category)} onPointerMove={tilt} onPointerLeave={untilt} onClick={() => props.onStart(sampleFor(language, index, area))}><span className="request-top"><span className="service-icon"><Icon size={21} strokeWidth={1.7}/></span><span className="request-kind" aria-hidden="true">{verticalName[verticalOf(category)]}</span><span className="request-lang" aria-hidden="true">{language}</span><ArrowUpRight size={16} className="request-arrow"/></span><strong>{category}</strong><span className="sample-quote">“{sampleFor(language, index, area)}”</span></button> })}</div>
     </section>
     <section className="transcript panel"><button className="transcript-toggle" onClick={() => setTranscript(value => !value)} aria-expanded={transcript} aria-controls="captions"><MessageSquareText size={18}/><strong>Session transcript</strong><span className="message-count">{session?.captions.length || 0} messages</span><ChevronDown size={16} className={transcript ? 'rotated' : ''}/></button>

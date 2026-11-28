@@ -86,6 +86,13 @@ class Desk:
         try:
             with self._tx() as db:
                 session = self._session(db, session_id)
+                if tool in ('propose_booking', 'confirm_booking', 'cancel_booking') and db.execute(
+                    "select 1 from events where session_id = ? and tool in ('book_on_website', 'web_booking') and status = 'done' limit 1",
+                    (session_id,),
+                ).fetchone():
+                    if session['phase'] == 'confirmed':
+                        raise Refused('Manage this booking on the partner website.')
+                    raise Refused('Use Saathi’s browser to review, approve or stop this partner request.')
                 result, detail, status = action(db, session)
                 self._log(db, session_id, tool, detail, started, status)
                 return result
@@ -332,7 +339,8 @@ class Desk:
             self._update(db, session_id, phase='confirmed')
             db.execute("insert into bookings (id, service, provider, area, slot, price_low, price_high, language, status, version, created, updated, details) values (?, ?, ?, ?, ?, ?, ?, ?, 'Booked', 1, ?, ?, ?)",
                        (session_id, session['category'], session['provider'], session['area'], session['slot'], session['price_low'], session['price_high'], session['language'], now, now, f'{summary} · {site} ref {reference}'))
-            self._notify(db, session_id, f'GharSaathi: Booking {session_id} confirmed on {site} (ref {reference}). {session["provider"]}, {summary[0].lower() + summary[1:]}, {session["slot"]}. Reply CANCEL to cancel.')
+            description = ', '.join(filter(None, (session['provider'], summary[0].lower() + summary[1:], session['slot'])))
+            self._notify(db, session_id, f'GharSaathi: Booking {session_id} confirmed on {site} (ref {reference}). {description}. Manage this booking on the partner website.')
             return {'booking_id': session_id, 'reference': reference}, f'Booked on {site} · ref {reference}', 'done'
         return self._run('web_booking', session_id, action)
 
